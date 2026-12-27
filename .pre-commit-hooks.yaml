@@ -1,0 +1,6 @@
+- id: envdoctor
+  name: envdoctor
+  description: Check environment variable consistency
+  entry: envdoctor .
+  language: golang
+  pass_filenames: false
