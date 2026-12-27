@@ -31,8 +31,8 @@ warning   drift               API_PORT      "compose.yml":9   default differs fr
 
 ```yaml
 repos:
-  - repo: https://github.com/OWNER/REPOSITORY
-    rev: RELEASE_TAG
+  - repo: https://github.com/Yash1907/envdoctor
+    rev: v0.1.0
     hooks:
       - id: envdoctor
 ```
@@ -40,7 +40,7 @@ repos:
 **GitHub Actions.** In a job that has already checked out your project, add the composite action. Replace the example repository and tag with the published coordinates. The action defaults to GitHub annotations.
 
 ```yaml
-- uses: OWNER/REPOSITORY@RELEASE_TAG
+- uses: Yash1907/envdoctor@v0.1.0
   with:
     path: .
     format: github
