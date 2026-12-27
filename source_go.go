@@ -1,20 +1,33 @@
 package main
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"strconv"
+	"strings"
 )
 
 func scanGo(inv *inventory, file string, data []byte) {
 	positions := token.NewFileSet()
-	source, err := parser.ParseFile(positions, file, data, parser.AllErrors)
+	source, err := parser.ParseFile(positions, file, data, parser.AllErrors|parser.ParseComments)
 	if err != nil {
 		inv.dynamic = true
+		inv.incomplete = append(inv.incomplete, file)
 	}
 	if source == nil {
 		return
+	}
+	for _, group := range source.Comments {
+		for _, comment := range group.List {
+			if strings.HasPrefix(comment.Text, "//") {
+				position := positions.PositionFor(comment.Pos(), false)
+				lineStart := bytes.LastIndexByte(data[:position.Offset], '\n') + 1
+				standalone := len(bytes.TrimSpace(data[lineStart:position.Offset])) == 0
+				inv.addIgnore(file, position.Line, comment.Text[2:], standalone)
+			}
+		}
 	}
 	osNames := make(map[string]bool)
 	for _, spec := range source.Imports {

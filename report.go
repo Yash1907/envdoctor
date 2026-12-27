@@ -22,9 +22,10 @@ type finding struct {
 	Kind     string `json:"kind"`
 	Name     string `json:"name"`
 	point
-	Summary string  `json:"summary"`
-	Context string  `json:"context,omitempty"`
-	Related []point `json:"related,omitempty"`
+	Summary  string  `json:"summary"`
+	Context  string  `json:"context,omitempty"`
+	Related  []point `json:"related,omitempty"`
+	syncable bool
 }
 
 type literalDefault struct {
@@ -46,7 +47,7 @@ func (inv *inventory) recordDefault(key string, at location, origin, value strin
 		mac.Sum(hash[:0])
 		distinct := 0
 		for _, existing := range inv.defaults[key] {
-			if existing.origin == origin {
+			if existing.origin == origin && inv.packages[existing.at.file] == inv.packages[at.file] {
 				if existing.hash == hash {
 					return
 				}
@@ -67,6 +68,7 @@ func newFinding(kind, name string, at location) finding {
 	switch kind {
 	case "missing":
 		f.Severity, f.Summary = "error", "no declaration found"
+		f.syncable = true
 	case "potentially-unused":
 		f.Summary = "no literal read found"
 	case "duplicate-definition":
@@ -77,6 +79,29 @@ func newFinding(kind, name string, at location) finding {
 	return f
 }
 
+func (inv *inventory) visible(definition, use string) bool {
+	scope := inv.packages[definition]
+	return scope == "" || scope == inv.packages[use]
+}
+
+func (inv *inventory) declared(name string, at location, excludeSelf bool) bool {
+	for _, definition := range inv.defined[name] {
+		if (!excludeSelf || definition != at) && inv.visible(definition.file, at.file) {
+			return true
+		}
+	}
+	return false
+}
+
+func (inv *inventory) usedInScope(at location, reads []location) bool {
+	for _, read := range reads {
+		if inv.visible(at.file, read.file) {
+			return true
+		}
+	}
+	return false
+}
+
 func (inv *inventory) findings(ignores []string) []finding {
 	ignore := make(map[string]bool)
 	for _, key := range ignores {
@@ -84,8 +109,11 @@ func (inv *inventory) findings(ignores []string) []finding {
 	}
 	all := inv.issues
 	for name, uses := range inv.used {
-		if len(inv.defined[name]) == 0 && !ignore[name] {
+		if !ignore[name] {
 			for _, at := range uses {
+				if inv.declared(name, at, false) {
+					continue
+				}
 				all = append(all, newFinding("missing", name, at))
 			}
 		}
@@ -98,14 +126,7 @@ func (inv *inventory) findings(ignores []string) []finding {
 			if branch.alternate || branch.defaulted && !unavailableFallback[i] {
 				continue
 			}
-			declared := false
-			for _, at := range inv.defined[branch.name] {
-				if at != read.at {
-					declared = true
-					break
-				}
-			}
-			if declared {
+			if inv.declared(branch.name, read.at, true) {
 				continue
 			}
 			if branch.parent >= 0 {
@@ -116,7 +137,7 @@ func (inv *inventory) findings(ignores []string) []finding {
 		}
 	}
 	for _, use := range inv.ciReads {
-		if use.namespace != "env" && len(inv.defined[use.name]) != 0 {
+		if use.namespace != "env" && inv.declared(use.name, use.at, false) {
 			continue
 		}
 		f := newFinding("ci-undocumented", use.name, use.at)
@@ -126,20 +147,30 @@ func (inv *inventory) findings(ignores []string) []finding {
 		}
 		all = append(all, f)
 	}
-	if !inv.dynamic {
-		for name, definitions := range inv.defined {
-			if len(inv.used[name]) == 0 && !inv.optional[name] && !ignore[name] {
-				for _, at := range definitions {
-					all = append(all, newFinding("potentially-unused", name, at))
+	for name, definitions := range inv.defined {
+		if !ignore[name] {
+			for _, at := range definitions {
+				scope := inv.packages[at.file]
+				if scope == "" && inv.dynamic || inv.dynamicPackages[scope] ||
+					inv.usedInScope(at, inv.used[name]) || inv.usedInScope(at, inv.optional[name]) {
+					continue
 				}
+				all = append(all, newFinding("potentially-unused", name, at))
 			}
 		}
 	}
 	for name, defaults := range inv.defaults {
-		seen := make(map[[2]string]bool)
+		seen := make(map[[3]string]bool)
 		for i, left := range defaults {
 			for _, right := range defaults[i+1:] {
-				pair := [2]string{left.origin, right.origin}
+				scope, otherScope := inv.packages[left.at.file], inv.packages[right.at.file]
+				if scope != "" && otherScope != "" && scope != otherScope {
+					continue
+				}
+				if scope == "" {
+					scope = otherScope
+				}
+				pair := [3]string{left.origin, right.origin, scope}
 				if pair[0] > pair[1] {
 					pair[0], pair[1] = pair[1], pair[0]
 				}
@@ -150,8 +181,19 @@ func (inv *inventory) findings(ignores []string) []finding {
 				f := newFinding("drift", name, left.at)
 				f.Summary = "default differs between " + left.origin + " and " + right.origin
 				f.Related = []point{toPoint(right.at)}
+				if scope != "" {
+					f.Context = "package " + scope
+				}
 				all = append(all, f)
 			}
+		}
+	}
+	for i := range all {
+		if scope := inv.packages[all[i].File]; scope != "" && !strings.HasPrefix(all[i].Context, "package ") {
+			if all[i].Context != "" {
+				all[i].Context += "; "
+			}
+			all[i].Context += "package " + scope
 		}
 	}
 	sort.SliceStable(all, func(i, j int) bool {
@@ -172,7 +214,7 @@ func (inv *inventory) findings(ignores []string) []finding {
 	})
 	result := make([]finding, 0, len(all))
 	for _, f := range all {
-		if ignore[f.Name] {
+		if ignore[f.Name] || inv.inlineIgnored(f.point, f.Name) {
 			continue
 		}
 		if len(result) > 0 {
@@ -218,6 +260,9 @@ func githubEscape(s string, property bool) string {
 }
 
 func writeFindings(out io.Writer, format string, findings []finding, color bool) error {
+	if format == "sarif" {
+		return writeSARIF(out, findings)
+	}
 	if format == "json" {
 		return json.NewEncoder(out).Encode(findings)
 	}

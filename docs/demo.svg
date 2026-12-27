@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="330" viewBox="0 0 920 330" role="img" aria-label="envdoctor terminal output example on full-stack-fastapi-template">
+  <rect width="920" height="330" rx="12" fill="#0d1117"/>
+  <rect x="0.5" y="0.5" width="919" height="329" rx="11.5" fill="none" stroke="#30363d"/>
+  <!-- Window bar -->
+  <path d="M12 0.5h896a11.5 11.5 0 0 1 11.5 11.5v26H0.5V12A11.5 11.5 0 0 1 12 0.5z" fill="#161b22"/>
+  <line x1="0.5" y1="38.5" x2="919.5" y2="38.5" stroke="#30363d"/>
+  <circle cx="22" cy="19" r="6" fill="#ff5f56"/>
+  <circle cx="42" cy="19" r="6" fill="#ffbd2e"/>
+  <circle cx="62" cy="19" r="6" fill="#27c93f"/>
+  <text x="460" y="23" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" text-anchor="middle">envdoctor --format table (full-stack-fastapi-template)</text>
+  <!-- Terminal content -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">
+    <text x="22" y="68" fill="#58a6ff">$ envdoctor --format table</text>
+    <text x="22" y="102" fill="#e6edf3" font-weight="bold">SEVERITY  KIND             NAME                     LOCATION                                    DETAIL</text>
+    <text x="22" y="128"><tspan fill="#ff7b72">error     </tspan><tspan fill="#e6edf3">missing          PLAYWRIGHT_BASE_URL      &quot;frontend/playwright.config.ts&quot;:4           no declaration found</tspan></text>
+    <text x="22" y="150"><tspan fill="#ff7b72">error     </tspan><tspan fill="#e6edf3">missing          PLAYWRIGHT_BASE_URL      &quot;frontend/playwright.config.ts&quot;:88          no declaration found</tspan></text>
+    <text x="22" y="172"><tspan fill="#ff7b72">error     </tspan><tspan fill="#e6edf3">missing          CI                       &quot;frontend/playwright.config.ts&quot;:19          no declaration found</tspan></text>
+    <text x="22" y="198"><tspan fill="#d29922">warning   </tspan><tspan fill="#e6edf3">ci-undocumented  ARTIFACT_VIEWER_ENABLED  &quot;.github/workflows/test-backend.yml&quot;:16     job at line 12 vars</tspan></text>
+    <text x="22" y="220"><tspan fill="#d29922">warning   </tspan><tspan fill="#e6edf3">ci-undocumented  DOMAIN                   &quot;.github/workflows/deploy-docker-compose&quot;:20 job at line 14 vars</tspan></text>
+    <text x="22" y="242"><tspan fill="#d29922">warning   </tspan><tspan fill="#e6edf3">ci-undocumented  FASTAPI_CLOUD_APP_ID     &quot;.github/workflows/deploy.yml&quot;:54           job at line 15, step at line 50 secrets</tspan></text>
+    <text x="22" y="264"><tspan fill="#d29922">warning   </tspan><tspan fill="#e6edf3">ci-undocumented  FASTAPI_CLOUD_TOKEN      &quot;.github/workflows/deploy.yml&quot;:53           job at line 15, step at line 50 secrets</tspan></text>
+    <text x="22" y="296" fill="#8b949e">potentially-unused check skipped because environment usage could not be fully resolved</text>
+  </g>
+</svg>

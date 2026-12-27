@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"flag"
@@ -23,12 +24,19 @@ type inventory struct {
 	used             map[string][]location
 	dynamic          bool
 	incomplete       []string
-	optional         map[string]bool
+	optional         map[string][]location
 	defaults         map[string][]literalDefault
 	driftKey         [32]byte
 	issues           []finding
 	ciReads          []ciReference
 	conditionalReads []conditionalRead
+	packages         map[string]string
+	dynamicPackages  map[string]bool
+	inline           map[location]map[string]bool
+	example          fs.FileInfo
+	exampleNewline   bool
+	exampleCRLF      bool
+	exampleOpenQuote bool
 }
 
 const maxFileSize = 2 << 20
@@ -37,6 +45,7 @@ type config struct {
 	Ignore        []string `json:"ignore"`
 	SkipDirs      []string `json:"skip_dirs"`
 	ExtraEnvFiles []string `json:"extra_env_files"`
+	packageScope  bool
 }
 
 func validName(name string) bool {
@@ -93,6 +102,9 @@ func readDefinitions(inv *inventory, file string, data io.Reader) error {
 		if quote == 0 && filepath.Base(file) == ".env.example" {
 			inv.recordDefault(key, at, ".env.example", dotenvValue(value))
 		}
+	}
+	if file == ".env.example" {
+		inv.exampleOpenQuote = quote != 0
 	}
 	return lines.Err()
 }
@@ -161,8 +173,13 @@ func loadConfig(root, path string) (config, error) {
 func scan(root string, cfg config, diagnostics io.Writer) (*inventory, error) {
 	inv := &inventory{
 		defined: make(map[string][]location), used: make(map[string][]location),
-		optional: make(map[string]bool), defaults: make(map[string][]literalDefault),
+		optional: make(map[string][]location), defaults: make(map[string][]literalDefault),
+		packages: make(map[string]string), inline: make(map[location]map[string]bool),
 	}
+	if cfg.packageScope {
+		inv.dynamicPackages = make(map[string]bool)
+	}
+	directories := make(map[string]string)
 	if _, err := rand.Read(inv.driftKey[:]); err != nil {
 		return nil, fmt.Errorf("could not initialize drift comparison")
 	}
@@ -185,6 +202,22 @@ func scan(root string, cfg config, diagnostics io.Writer) (*inventory, error) {
 					return filepath.SkipDir
 				}
 			}
+			if cfg.packageScope {
+				pkg := directories[filepath.Dir(path)]
+				if path != root {
+					for _, marker := range []string{"package.json", "pyproject.toml", "go.mod", "Cargo.toml"} {
+						info, statErr := os.Lstat(filepath.Join(path, marker))
+						if statErr == nil && info.Mode().IsRegular() {
+							pkg = file
+							break
+						}
+						if statErr != nil && !os.IsNotExist(statErr) {
+							return statErr
+						}
+					}
+				}
+				directories[path] = pkg
+			}
 			return nil
 		}
 		if !entry.Type().IsRegular() {
@@ -200,6 +233,17 @@ func scan(root string, cfg config, diagnostics io.Writer) (*inventory, error) {
 				return nil
 			}
 		}
+		if cfg.packageScope {
+			inv.packages[file] = directories[filepath.Dir(path)]
+			alreadyDynamic := inv.dynamic
+			inv.dynamic = false
+			defer func() {
+				if inv.dynamic {
+					inv.dynamicPackages[inv.packages[file]] = true
+				}
+				inv.dynamic = alreadyDynamic || inv.dynamic
+			}()
+		}
 		data, err := boundedRead(path)
 		if err != nil {
 			return err
@@ -212,6 +256,16 @@ func scan(root string, cfg config, diagnostics io.Writer) (*inventory, error) {
 		}
 		switch {
 		case isDotenv:
+			inv.hashComments(file, string(data), false)
+			if file == ".env.example" {
+				inv.example, err = entry.Info()
+				if err != nil {
+					return err
+				}
+				inv.exampleNewline = len(data) == 0 || data[len(data)-1] == '\n'
+				lastNewline := bytes.LastIndexByte(data, '\n')
+				inv.exampleCRLF = lastNewline > 0 && data[lastNewline-1] == '\r'
+			}
 			if err := readDefinitions(inv, file, strings.NewReader(string(data))); err != nil {
 				return fmt.Errorf("could not scan dotenv file %q", file)
 			}
@@ -239,7 +293,9 @@ func run(args []string, out, diagnostics io.Writer) int {
 	flags := flag.NewFlagSet("envdoctor", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.Usage = func() { fmt.Fprintln(diagnostics, "Usage: envdoctor [flags] [directory]") }
-	format := flags.String("format", "text", "text, table, json, or github")
+	format := flags.String("format", "text", "text, table, json, github, or sarif")
+	scope := flags.String("scope", "global", "declaration scope: global or package")
+	syncExample := flags.Bool("sync-example", false, "append missing names to the root .env.example")
 	noColor := flags.Bool("no-color", false, "disable ANSI colors")
 	ci := flags.Bool("ci", false, "disable ANSI colors for CI")
 	configPath := flags.String("config", "", "configuration file")
@@ -260,9 +316,13 @@ func run(args []string, out, diagnostics io.Writer) int {
 		return 2
 	}
 	switch *format {
-	case "text", "table", "json", "github":
+	case "text", "table", "json", "github", "sarif":
 	default:
-		fmt.Fprintln(diagnostics, "invalid output format (choose text, table, json, or github)")
+		fmt.Fprintln(diagnostics, "invalid output format (choose text, table, json, github, or sarif)")
+		return 2
+	}
+	if *scope != "global" && *scope != "package" {
+		fmt.Fprintln(diagnostics, "invalid scope (choose global or package)")
 		return 2
 	}
 	if flags.NArg() > 1 {
@@ -296,12 +356,25 @@ func run(args []string, out, diagnostics io.Writer) int {
 		fmt.Fprintln(diagnostics, err)
 		return 2
 	}
+	cfg.packageScope = *scope == "package"
 	inv, err := scan(root, cfg, diagnostics)
 	if err != nil {
 		fmt.Fprintln(diagnostics, err)
 		return 2
 	}
 	findings := inv.findings(append(cfg.Ignore, ignores...))
+	if *syncExample && len(inv.incomplete) == 0 {
+		added, syncErr := inv.syncExample(root, findings)
+		if syncErr != nil {
+			fmt.Fprintln(diagnostics, syncErr)
+			return 2
+		}
+		if len(added) == 0 {
+			fmt.Fprintln(diagnostics, "no new names appended to .env.example")
+		} else {
+			fmt.Fprintln(diagnostics, "synced .env.example, added "+strings.Join(added, ", "))
+		}
+	}
 	_, envNoColor := os.LookupEnv("NO_COLOR")
 	if err := writeFindings(out, *format, findings, !*noColor && !*ci && !envNoColor && terminal(out)); err != nil {
 		fmt.Fprintln(diagnostics, "could not write findings")
@@ -312,7 +385,11 @@ func run(args []string, out, diagnostics io.Writer) int {
 		if *format == "text" {
 			status = out
 		}
-		fmt.Fprintln(status, "potentially-unused check skipped because environment usage could not be fully resolved")
+		if cfg.packageScope {
+			fmt.Fprintln(status, "potentially-unused check skipped in scopes with unresolved environment usage")
+		} else {
+			fmt.Fprintln(status, "potentially-unused check skipped because environment usage could not be fully resolved")
+		}
 	}
 	if len(inv.incomplete) > 0 {
 		for _, file := range inv.incomplete {

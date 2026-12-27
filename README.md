@@ -2,7 +2,9 @@
 
 Envdoctor finds missing, potentially unused, duplicate, and inconsistent environment variable declarations before they cause a deployment surprise.
 
-Run it with zero configuration. The scan is read-only, never executes project code, and never prints environment variable values.
+Run it with zero configuration. The scan is read-only unless you pass `--sync-example`, never executes project code, and never prints environment variable values.
+
+![envdoctor terminal output on full-stack-fastapi-template](docs/demo.svg)
 
 ## Quickstart
 
@@ -16,6 +18,7 @@ envdoctor --format table
 SEVERITY  KIND                NAME          LOCATION          DETAIL
 error     missing             DATABASE_URL  "app/config.ts":8  no declaration found
 warning   potentially-unused  LEGACY_PORT   ".env.example":4  no literal read found
+warning   drift               API_PORT      "compose.yml":9   default differs from ".env.example":2
 ```
 
 ## Install
@@ -44,7 +47,7 @@ repos:
     ignore: LEGACY_PORT
 ```
 
-The action also accepts `config` for an explicit configuration file. Paths are relative to the caller’s workspace.
+The action also accepts `config` for an explicit configuration file. Paths are relative to the caller's workspace.
 
 ## Command line
 
@@ -52,7 +55,9 @@ The action also accepts `config` for an explicit configuration file. Paths are r
 
 | Flag | Behavior |
 | --- | --- |
-| `--format text\|table\|json\|github` | Select output format. Defaults to `text`. |
+| `--format text\|table\|json\|github\|sarif` | Select output format. Defaults to `text`. `sarif` emits SARIF 2.1.0 with zero secret values or source snippets. |
+| `--scope global\|package` | `global` (default) pools declarations across the root. `package` isolates each package (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`) while sharing root-level defaults. |
+| `--sync-example` | Opt-in write mode: append missing variable names as empty `KEY=` placeholders to `.env.example` (preserving CRLF/LF). Never reads or copies values. Skipped on incomplete scans. |
 | `--no-color` | Disable ANSI colors in terminal tables. The `NO_COLOR` environment variable also disables colors. |
 | `--ci` | Disable ANSI colors for CI logs. Findings exit with code 1 in regular and CI runs. |
 | `--ignore NAME1,NAME2` | Ignore findings for these names. Repeat the flag to add more names. |
@@ -65,21 +70,35 @@ The action also accepts `config` for an explicit configuration file. Paths are r
 | 1 | One or more errors or warnings |
 | 2 | Invalid usage, read or configuration error, invalid infrastructure YAML, or incomplete analysis |
 
+## Inline ignores
+
+Suppress specific false positives directly in source, dotenv, Docker, Compose, or workflow files. Put the comment on the same line, or on its own line immediately above:
+
+```ts
+// envdoctor:ignore LEGACY_PORT,DEBUG
+const port = process.env.LEGACY_PORT
+```
+
+```py
+# envdoctor:ignore
+value = os.getenv("RUNTIME_ONLY")
+```
+
+Use `# envdoctor:ignore` for Python, dotenv, Docker, Compose, and GitHub Actions YAML, and `// envdoctor:ignore` for Go, JavaScript, and TypeScript. A trailing comment only affects its own line.
+
 ## What it scans
 
 | Files | Recognized inputs |
 | --- | --- |
 | Dotenv | `.env`, `.env.example`, `.env.local`, `.env.development`, `.env.production`, `.env.test`, `.env.*.example`, and `.env.sample`. Repeated declarations in a file produce a warning. |
-| JavaScript and TypeScript | Literal property and bracket reads on `process.env` and `import.meta.env`. |
-| Python | Literal reads via `os.getenv`, `os.environ.get`, and `os.environ[...]`. |
+| JavaScript and TypeScript | Literal property and bracket reads on `process.env` and `import.meta.env`, plus simple local aliases (`const env = process.env`) and simple object destructuring (`const { A, B: alias, C = "fallback" } = process.env`). |
+| Python | Literal reads via `os.getenv`, `os.environ.get`, and `os.environ[...]`, `import os as <alias>`, `from os import getenv, environ` (with optional aliases), and literal reads inside f-string replacement expressions. |
 | Go | Literal reads via `os.Getenv` and `os.LookupEnv`, including named imports of `os`. |
-| Docker | `ENV` and `ARG` declarations and simple interpolations in `Dockerfile`, `Dockerfile.*`, and `*.Dockerfile`. |
-| Compose | Service `environment` mappings and lists in `compose.yml`, `compose.yaml`, `docker-compose.yml`, and `docker-compose.yaml`. |
-| GitHub Actions | Workflow-, job-, and step-level `env` scopes plus direct `secrets.NAME`, `vars.NAME`, and `env.NAME` expressions in workflow YAML. |
+| Docker | `ENV` and `ARG` declarations and interpolations (including fallback/alternate operators) in `Dockerfile`, `Dockerfile.*`, and `*.Dockerfile`. |
+| Compose | Service `environment` mappings (including explicit empty values) and lists in `compose.yml`, `compose.yaml`, `docker-compose.yml`, and `docker-compose.yaml`. |
+| GitHub Actions | Workflow-, job-, and step-level `env` scopes plus direct `secrets.NAME`, `vars.NAME`, and `env.NAME` expressions in workflow YAML. Exact `secrets.GITHUB_TOKEN` and built-in `GITHUB_*`/`RUNNER_*` `env` variables are exempted. |
 
-The recursive scan pools dotenv, Docker, and Compose declarations within the scan root. An example declaration satisfies a source reference. GitHub Actions `env` lookups use their own workflow, job, and step scopes. The scanner skips symlinks and common dependency and build directories. A matching file larger than 2 MiB is skipped and makes the scan incomplete.
-
-Drift compares supported literal defaults across `.env.example`, Dockerfiles, and Compose. Local `.env` values are excluded from drift.
+The scanner skips symlinks and common dependency and build directories. A matching file larger than 2 MiB is skipped and makes the scan incomplete (exit 2). Drift compares HMAC-SHA256 fingerprints of literal defaults across `.env.example`, Dockerfiles, and Compose; local `.env` values are excluded from drift and never retained in raw form.
 
 ## Configuration
 
@@ -95,8 +114,8 @@ Place this in `.envdoctor.json` at the scan root. List directories and extra dot
 
 ## Limits
 
-- JavaScript, TypeScript, and Python use token matching. Aliases, wrappers, complex assignment targets, JSX, and shadowed names can affect results.
-- Recognized dynamic access suppresses potentially unused findings. The scanner still reports known missing literals. Python formatted string bodies are skipped, with exit code 2 to flag incomplete analysis.
-- YAML aliases and merges are resolved within depth and size limits. Cycles and merges the scanner cannot resolve make the scan incomplete. Complex Docker syntax, advanced expansion operators, shell reads, and environment variables injected at runtime can fall outside the scan. Treat potentially unused findings as leads to verify before removing declarations.
+- JavaScript, TypeScript, and Python use token matching rather than full AST parsers. Complex bindings, wrappers, JSX, and shadowed names can affect results.
+- Recognized dynamic access suppresses potentially unused findings while still reporting known missing literals. Unparseable Python f-strings, Go syntax errors, oversized files, and cyclic or unresolvable YAML merges make the scan incomplete (exit 2) and block `--sync-example`.
+- Complex Docker syntax, advanced shell expansion operators, shell scripts, and runtime-injected variables (such as `CI` or `GITHUB_STEP_SUMMARY`) may appear as missing unless declared or ignored. Treat potentially unused findings as leads to verify before removing declarations.
 
 See the [security policy](SECURITY.md) for private reporting instructions.

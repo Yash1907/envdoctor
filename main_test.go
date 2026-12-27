@@ -2,11 +2,285 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestScriptAliasesAndFormattedExpressions(t *testing.T) {
+	root := project(t, map[string]string{
+		"app.ts": `const env = process.env;
+let e = import.meta.env
+const { A, B: alias, C = 'hidden-fallback' } = process.env;
+console.log(env.READ, e['BRACKET']);
+env.WRITE = 'hidden-assignment';
+delete e.DELETE;
+{ const env = {}; console.log(env.SHADOW); }
+`,
+		"app.py": `import os as platform_os
+from os import getenv as get, environ
+from os import (environ as variables, getenv)
+platform_os.getenv('ALIAS')
+get('GET')
+environ['DIRECT']
+variables.get('MAPPED')
+getenv('NORMAL')
+variables['PY_WRITE'] = 'hidden-python'
+del environ['PY_DELETE']
+message = f"{get('FORMAT')!r:{int(f'{getenv("WIDTH")}')}} {variables['DEBUG']=}"
+plain = f"{{os.getenv('NOT_A_READ')}}"
+`,
+		".env.example": "UNUSED=\n",
+	})
+	var out, diagnostics bytes.Buffer
+	code := run([]string{root}, &out, &diagnostics)
+	for _, name := range []string{"A", "B", "C", "READ", "BRACKET", "ALIAS", "GET", "DIRECT", "MAPPED", "NORMAL", "FORMAT", "WIDTH", "DEBUG"} {
+		if !strings.Contains(out.String(), "missing "+name+" ") {
+			t.Errorf("missing expected finding for %s", name)
+		}
+	}
+	for _, name := range []string{"WRITE", "DELETE", "SHADOW", "PY_WRITE", "PY_DELETE", "NOT_A_READ"} {
+		if strings.Contains(out.String(), "missing "+name+" ") {
+			t.Errorf("unexpected missing finding for %s", name)
+		}
+	}
+	if code != 1 || !strings.Contains(out.String(), "potentially-unused UNUSED ") || diagnostics.Len() != 0 ||
+		strings.Contains(out.String(), "hidden-") {
+		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+}
+
+func TestMalformedPythonFormattedStringIsIncomplete(t *testing.T) {
+	root := project(t, map[string]string{"app.py": "message = f\"{os.getenv('BROKEN')\"\n"})
+	var out, diagnostics bytes.Buffer
+	if code := run([]string{root}, &out, &diagnostics); code != 2 ||
+		!strings.Contains(diagnostics.String(), "incomplete source analysis") {
+		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+}
+
+func TestPackageScopeUsesNearestManifestAndSharedRoot(t *testing.T) {
+	root := project(t, map[string]string{
+		".env.example":     "SHARED=\n",
+		"a/package.json":   "{}",
+		"a/.env":           "LOCAL=\n",
+		"a/src/app.js":     "process.env.LOCAL; process.env.SHARED;",
+		"a/nested/go.mod":  "module nested\n",
+		"a/nested/app.js":  "process.env.LOCAL;",
+		"b/pyproject.toml": "",
+		"b/app.py":         "os.getenv('LOCAL')\nos.getenv('SHARED')\n",
+		"b/Dockerfile":     "ENV DOCKER_LOCAL=\n",
+		"b/compose.yml":    "services: {worker: {environment: {COMPOSE_LOCAL: ''}}}",
+		"b/worker.js":      "process.env.DOCKER_LOCAL; process.env.COMPOSE_LOCAL;",
+		"c/Cargo.toml":     "",
+		"c/app.js":         "process.env.DOCKER_LOCAL; process.env.COMPOSE_LOCAL;",
+	})
+	for _, scope := range []string{"global", "package"} {
+		var out, diagnostics bytes.Buffer
+		code := run([]string{"--scope", scope, root}, &out, &diagnostics)
+		if scope == "global" {
+			if code != 0 || out.Len() != 0 || diagnostics.Len() != 0 {
+				t.Fatalf("global code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+			}
+			continue
+		}
+		var lines int
+		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			if strings.HasPrefix(line, "missing ") {
+				lines++
+			}
+		}
+		if code != 1 || lines != 4 || !strings.Contains(out.String(), "package a/nested") ||
+			!strings.Contains(out.String(), "package b)") || !strings.Contains(out.String(), "package c)") ||
+			strings.Contains(out.String(), "missing SHARED") || diagnostics.Len() != 0 {
+			t.Fatalf("package code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+		}
+	}
+}
+
+func TestPackageScopeKeepsSiblingUnusedChecks(t *testing.T) {
+	root := project(t, map[string]string{
+		".env.example":   "SHARED_MAYBE=\n",
+		"a/package.json": "{}",
+		"a/.env":         "MAYBE=\n",
+		"a/app.js":       "process.env[name];",
+		"b/package.json": "{}",
+		"b/.env":         "UNUSED=\n",
+	})
+	var out, diagnostics bytes.Buffer
+	code := run([]string{"--scope", "package", root}, &out, &diagnostics)
+	if code != 1 || !strings.Contains(out.String(), "potentially-unused UNUSED \"b/.env\":1") ||
+		strings.Contains(out.String(), "MAYBE") || diagnostics.Len() != 0 {
+		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+}
+
+func TestInlineIgnoreComments(t *testing.T) {
+	root := project(t, map[string]string{
+		"app.js": `// envdoctor:ignore JS_HIDDEN, JS_OTHER
+process.env.JS_HIDDEN; process.env.JS_VISIBLE;
+const copy = "// envdoctor:ignore";
+process.env.JS_AFTER;
+`,
+		"app.py":      "os.getenv('PY_VISIBLE') # envdoctor:ignore\nos.getenv('PY_VISIBLE')\n",
+		"app.go":      "package app\nimport \"os\"\n// envdoctor:ignore GO_HIDDEN\nvar _ = os.Getenv(\"GO_HIDDEN\")\nvar _ = os.Getenv(\"GO_VISIBLE\")\n",
+		".env":        "DOTENV_HIDDEN=hidden-secret # envdoctor:ignore DOTENV_HIDDEN\nDOTENV_VISIBLE=hidden-secret\n",
+		"Dockerfile":  "# envdoctor:ignore DOCKER_HIDDEN\nENV A=$DOCKER_HIDDEN\nENV B=$DOCKER_VISIBLE\n",
+		"compose.yml": "services:\n  web:\n    environment:\n      - COMPOSE_HIDDEN # envdoctor:ignore COMPOSE_HIDDEN\n      - COMPOSE_VISIBLE\n",
+		".github/workflows/ci.yml": "jobs:\n  test:\n    steps:\n      # envdoctor:ignore CI_HIDDEN\n" +
+			"      - run: echo '${{ secrets.CI_HIDDEN }} ${{ vars.CI_VISIBLE }}'\n",
+	})
+	var out, diagnostics bytes.Buffer
+	code := run([]string{root}, &out, &diagnostics)
+	for _, name := range []string{"JS_VISIBLE", "JS_AFTER", "PY_VISIBLE", "GO_VISIBLE", "DOTENV_VISIBLE", "DOCKER_VISIBLE", "COMPOSE_VISIBLE", "CI_VISIBLE"} {
+		if !strings.Contains(out.String(), name) {
+			t.Errorf("expected finding for %s", name)
+		}
+	}
+	if code != 1 || strings.Contains(out.String(), "HIDDEN") || strings.Contains(out.String(), "hidden-secret") || diagnostics.Len() != 0 {
+		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+	if strings.Contains(out.String(), "missing PY_VISIBLE \"app.py\":1") ||
+		!strings.Contains(out.String(), "missing PY_VISIBLE \"app.py\":2") {
+		t.Fatalf("the trailing Python ignore should affect only its own line: %s", &out)
+	}
+}
+
+func TestTrailingSlashIgnoreDoesNotApplyToNextLine(t *testing.T) {
+	root := project(t, map[string]string{
+		"app.js": "process.env.SAME; // envdoctor:ignore SAME\nprocess.env.SAME;\n",
+		"app.go": "package app\nimport \"os\"\nvar _ = os.Getenv(\"SAME\") // envdoctor:ignore SAME\nvar _ = os.Getenv(\"SAME\")\n",
+	})
+	var out, diagnostics bytes.Buffer
+	code := run([]string{root}, &out, &diagnostics)
+	if code != 1 || out.String() != "missing SAME \"app.go\":4\nmissing SAME \"app.js\":2\n" ||
+		diagnostics.Len() != 0 {
+		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+}
+
+func TestSyncExamplePreservesCRLF(t *testing.T) {
+	for _, tc := range []struct{ name, ending string }{
+		{"with trailing newline", "\r\n"},
+		{"without trailing newline", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const existing = "# existing\r\nALREADY=kept"
+			root := project(t, map[string]string{
+				".env.example": existing + tc.ending,
+				"app.js":       "process.env.ALREADY; process.env.ADD; process.env.BONUS;",
+			})
+			var out, diagnostics bytes.Buffer
+			code := run([]string{"--sync-example", root}, &out, &diagnostics)
+			data, err := os.ReadFile(filepath.Join(root, ".env.example"))
+			if code != 1 || err != nil || string(data) != existing+"\r\nADD=\r\nBONUS=\r\n" {
+				t.Fatalf("expected CRLF additions and exit 1, got code %d and read error %v", code, err)
+			}
+		})
+	}
+}
+
+func TestSARIFUsesSafeLocationsAndMessages(t *testing.T) {
+	root := project(t, map[string]string{
+		"src/spaced name.js": "process.env.REQUIRED ?? 'hidden-fallback';",
+		".env":               "UNUSED=hidden-value\n",
+	})
+	var out, diagnostics bytes.Buffer
+	code := run([]string{"--format", "sarif", root}, &out, &diagnostics)
+	var log struct {
+		Schema  string `json:"$schema"`
+		Version string
+		Runs    []struct {
+			Tool    struct{ Driver struct{ Name string } }
+			Results []struct {
+				RuleID, Level string
+				Message       struct{ Text string }
+				Locations     []struct {
+					PhysicalLocation struct {
+						ArtifactLocation struct{ URI string }
+						Region           struct{ StartLine int }
+					}
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(out.Bytes(), &log); err != nil || log.Schema == "" || log.Version != "2.1.0" ||
+		len(log.Runs) != 1 || log.Runs[0].Tool.Driver.Name != "envdoctor" || len(log.Runs[0].Results) != 2 ||
+		code != 1 || diagnostics.Len() != 0 || strings.Contains(out.String(), "hidden-") || strings.Contains(out.String(), "snippet") {
+		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+	first := log.Runs[0].Results[0]
+	if first.RuleID != "missing" || first.Level != "error" || !strings.Contains(first.Message.Text, "REQUIRED") ||
+		len(first.Locations) != 1 || first.Locations[0].PhysicalLocation.ArtifactLocation.URI != "src/spaced%20name.js" ||
+		first.Locations[0].PhysicalLocation.Region.StartLine != 1 {
+		t.Fatalf("unexpected result: %+v", first)
+	}
+}
+
+func TestSyncExampleAppendsOnlySortedMissingNames(t *testing.T) {
+	root := project(t, map[string]string{
+		".env":         "USED=local-secret\n",
+		".env.example": "# keep\nUSED=example-secret",
+		"app.js": "process.env.Z_LAST; process.env.A_FIRST; process.env.USED; process.env.A_FIRST;\n" +
+			"process.env.SKIP_CLI; process.env.SKIP_INLINE; // envdoctor:ignore SKIP_INLINE\n",
+	})
+	example := filepath.Join(root, ".env.example")
+	check := func(want string) {
+		t.Helper()
+		data, err := os.ReadFile(example)
+		if err != nil || string(data) != want {
+			t.Fatal("unexpected .env.example contents")
+		}
+	}
+	const original = "# keep\nUSED=example-secret"
+	var out, diagnostics bytes.Buffer
+	args := []string{"--ignore", "SKIP_CLI", root}
+	run(args, &out, &diagnostics)
+	check(original)
+	out.Reset()
+	diagnostics.Reset()
+	args = append([]string{"--sync-example", "--format", "sarif"}, args...)
+	if code := run(args, &out, &diagnostics); code != 1 ||
+		diagnostics.String() != "synced .env.example, added A_FIRST, Z_LAST\n" ||
+		strings.Contains(out.String(), "secret") || !json.Valid(out.Bytes()) {
+		t.Fatalf("unexpected sync result, code=%d, stderr=%q", code, &diagnostics)
+	}
+	const want = original + "\nA_FIRST=\nZ_LAST=\n"
+	check(want)
+	out.Reset()
+	diagnostics.Reset()
+	if code := run(args, &out, &diagnostics); code != 0 {
+		t.Fatalf("repeat sync returned %d", code)
+	}
+	check(want)
+}
+
+func TestSyncExampleCreatesFileAndRefusesIncompleteScan(t *testing.T) {
+	root := project(t, map[string]string{
+		"app.js": "process.env.NEW;",
+		"app.py": "x = f\"{os.getenv(key)}\"\n",
+	})
+	var out, diagnostics bytes.Buffer
+	args := []string{"--sync-example", root}
+	example := filepath.Join(root, ".env.example")
+	if code := run(args, &out, &diagnostics); code != 2 {
+		t.Fatalf("expected incomplete scan, got %d", code)
+	}
+	if _, err := os.Stat(example); !os.IsNotExist(err) {
+		t.Fatal("incomplete scan wrote an example file")
+	}
+	if err := os.WriteFile(filepath.Join(root, "app.py"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run(args, &out, &diagnostics); code != 1 {
+		t.Fatalf("expected pre-sync findings, got %d", code)
+	}
+	if data, err := os.ReadFile(example); err != nil || string(data) != "NEW=\n" {
+		t.Fatal("sync did not create the expected file")
+	}
+}
 
 func project(t *testing.T, files map[string]string) string {
 	t.Helper()
@@ -92,8 +366,9 @@ func TestRunCleanAndErrorExitCodes(t *testing.T) {
 func TestMalformedSourceDoesNotEchoSourceText(t *testing.T) {
 	root := project(t, map[string]string{".env": "MAYBE=hidden\n", "app.go": "package app\nvar secret = \"hidden\n"})
 	var out, diagnostics bytes.Buffer
-	if code := run([]string{root}, &out, &diagnostics); code != 0 || diagnostics.Len() != 0 ||
-		!strings.Contains(out.String(), "check skipped") || strings.Contains(out.String(), "hidden") {
+	if code := run([]string{root}, &out, &diagnostics); code != 2 ||
+		diagnostics.String() != "incomplete source analysis for \"app.go\"\n" ||
+		!strings.Contains(out.String(), "check skipped") || strings.Contains(out.String()+diagnostics.String(), "hidden") {
 		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
 	}
 }
@@ -126,14 +401,14 @@ os.getenv("AFTER")
 	})
 	var out, diagnostics bytes.Buffer
 	code := run([]string{root}, &out, &diagnostics)
-	want := "missing AFTER \"app.py\":6\npotentially-unused check skipped because environment usage could not be fully resolved\n"
-	if code != 2 || out.String() != want || diagnostics.String() != "incomplete source analysis for \"app.py\"\n" {
+	want := "missing AFTER \"app.py\":6\n"
+	if code != 1 || out.String() != want || diagnostics.Len() != 0 {
 		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
 	}
 }
 
-func TestPythonFormattedStringAloneIsIncomplete(t *testing.T) {
-	root := project(t, map[string]string{"app.py": "import os\nmessage = f\"{os.getenv('MISSING')}\"\n"})
+func TestPythonFormattedStringWithComputedEnvironmentKeyIsIncomplete(t *testing.T) {
+	root := project(t, map[string]string{"app.py": "import os\nmessage = f\"{os.getenv(key)}\"\n"})
 	var out, diagnostics bytes.Buffer
 	if code := run([]string{root}, &out, &diagnostics); code != 2 ||
 		!strings.Contains(out.String(), "check skipped") || diagnostics.String() != "incomplete source analysis for \"app.py\"\n" {
@@ -224,10 +499,13 @@ func TestGoReportsReadsFromPartialParse(t *testing.T) {
 			"var broken = )\nvar after = os.Getenv(\"AFTER\")\n",
 	})
 	var out, diagnostics bytes.Buffer
-	code := run([]string{root}, &out, &diagnostics)
+	code := run([]string{"--sync-example", root}, &out, &diagnostics)
 	want := "missing AFTER \"app.go\":5\nmissing BEFORE \"app.go\":3\n" +
 		"potentially-unused check skipped because environment usage could not be fully resolved\n"
-	if code != 1 || out.String() != want || diagnostics.Len() != 0 {
+	if code != 2 || out.String() != want || diagnostics.String() != "incomplete source analysis for \"app.go\"\n" {
 		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".env.example")); !os.IsNotExist(err) {
+		t.Fatal("an incomplete Go scan must not write .env.example")
 	}
 }

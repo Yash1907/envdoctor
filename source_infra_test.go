@@ -326,7 +326,7 @@ func TestWorkflowBuiltInExemptionOnlyAppliesToEnv(t *testing.T) {
 		".github/workflows/a.yml": `jobs:
   check:
     steps:
-      - run: echo '${{ env.GITHUB_TOKEN }} ${{ env.RUNNER_TEMP }} ${{ secrets.GITHUB_PRIVATE }} ${{ vars.RUNNER_CUSTOM }}'
+      - run: echo '${{ env.GITHUB_TOKEN }} ${{ env.RUNNER_TEMP }} ${{ secrets.GITHUB_TOKEN }} ${{ secrets.GITHUB_PRIVATE }} ${{ vars.RUNNER_CUSTOM }}'
 `,
 	})
 	var out, diagnostics bytes.Buffer

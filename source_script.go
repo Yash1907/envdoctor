@@ -6,6 +6,7 @@ type scriptToken struct {
 	text  string
 	line  int
 	value bool
+	field bool
 }
 
 func identifierStart(b byte) bool {
@@ -20,11 +21,10 @@ func (tok scriptToken) is(s string) bool {
 	return !tok.value && tok.text == s
 }
 
-func scriptTokens(src string, python bool) ([]scriptToken, bool) {
+func scriptTokens(src string, python bool, line int, comment func(int, string, bool)) ([]scriptToken, bool) {
 	var tokens []scriptToken
 	var templates []int
 	opaque := false
-	line := 1
 	for i := 0; i < len(src); {
 		start := i
 		b := src[i]
@@ -38,6 +38,13 @@ func scriptTokens(src string, python bool) ([]scriptToken, bool) {
 		if python && b == '#' || !python && (strings.HasPrefix(src[i:], "//") || i == 0 && strings.HasPrefix(src, "#!")) {
 			for i < len(src) && src[i] != '\n' {
 				i++
+			}
+			lineStart := strings.LastIndexByte(src[:start], '\n') + 1
+			standalone := strings.TrimSpace(src[lineStart:start]) == ""
+			if python {
+				comment(line, src[start+1:i], standalone)
+			} else if strings.HasPrefix(src[start:i], "//") {
+				comment(line, src[start+2:i], standalone)
 			}
 			continue
 		}
@@ -109,12 +116,30 @@ func scriptTokens(src string, python bool) ([]scriptToken, bool) {
 				delim = strings.Repeat(delim, 3)
 			}
 			if python && pythonFormatted(src, i) {
-				end, ok := skipPythonFormatted(src, i+len(delim), delim, 0)
+				if len(tokens) > 0 {
+					tokens = tokens[:len(tokens)-1]
+				}
+				var fields []scriptToken
+				fieldOffset, fieldLine := start, line
+				end, ok := skipPythonFormatted(src, i+len(delim), delim, 0, func(from, to int) {
+					fieldLine += strings.Count(src[fieldOffset:from], "\n")
+					fieldOffset = from
+					expr, incomplete := scriptTokens(src[from:to], true, fieldLine, func(line int, text string, standalone bool) {
+						comment(line, text, standalone && line != fieldLine)
+					})
+					opaque = opaque || incomplete || len(expr) == 0
+					fields = append(fields, scriptToken{text: "{", line: fieldLine})
+					for _, token := range expr {
+						token.field = true
+						fields = append(fields, token)
+					}
+					fields = append(fields, scriptToken{text: "}", line: fieldLine})
+				})
 				if !ok {
 					return tokens, true
 				}
-				opaque = true
 				tokens = append(tokens, scriptToken{line: line, value: true})
+				tokens = append(tokens, fields...)
 				i = end
 				line += strings.Count(src[start:i], "\n")
 				continue
@@ -174,7 +199,7 @@ func pythonFormatted(src string, quote int) bool {
 
 // Skip a formatted string or a replacement field's format specifier. A format
 // specifier ends at its closing brace and may contain nested replacement fields.
-func skipPythonFormatted(src string, i int, end string, depth int) (int, bool) {
+func skipPythonFormatted(src string, i int, end string, depth int, field func(int, int)) (int, bool) {
 	for i < len(src) {
 		switch {
 		case strings.HasPrefix(src[i:], end):
@@ -188,11 +213,16 @@ func skipPythonFormatted(src string, i int, end string, depth int) (int, bool) {
 				i += 2
 				continue
 			}
-			next, ok := skipPythonField(src, i+1, depth+1)
+			next, ok := skipPythonField(src, i+1, depth+1, field)
 			if !ok {
 				return 0, false
 			}
 			i = next
+		case src[i] == '}' && end != "}":
+			if !strings.HasPrefix(src[i:], "}}") {
+				return 0, false
+			}
+			i += 2
 		default:
 			i++
 		}
@@ -200,23 +230,47 @@ func skipPythonFormatted(src string, i int, end string, depth int) (int, bool) {
 	return 0, false
 }
 
-func skipPythonField(src string, i, depth int) (int, bool) {
+func skipPythonField(src string, i, depth int, field func(int, int)) (int, bool) {
 	if depth > 128 {
 		return 0, false
 	}
-	nested := 0
+	start, expressionEnd := i, -1
+	var closers []byte
+	emit := func(end int) {
+		if field != nil {
+			if expressionEnd >= 0 {
+				end = expressionEnd
+			}
+			field(start, end)
+		}
+	}
 	for i < len(src) {
 		switch src[i] {
 		case '(', '[', '{':
-			nested++
+			closers = append(closers, map[byte]byte{'(': ')', '[': ']', '{': '}'}[src[i]])
 		case ')', ']', '}':
-			if nested == 0 {
+			if len(closers) == 0 {
+				if src[i] == '}' {
+					emit(i)
+				}
 				return i + 1, src[i] == '}'
 			}
-			nested--
+			if closers[len(closers)-1] != src[i] {
+				return 0, false
+			}
+			closers = closers[:len(closers)-1]
 		case ':':
-			if nested == 0 {
-				return skipPythonFormatted(src, i+1, "}", depth)
+			if len(closers) == 0 {
+				emit(i)
+				return skipPythonFormatted(src, i+1, "}", depth, field)
+			}
+		case '!', '=':
+			if len(closers) == 0 && expressionEnd < 0 {
+				suffix := strings.TrimLeft(src[i+1:], " \t")
+				if src[i] == '!' && !strings.HasPrefix(suffix, "=") ||
+					src[i] == '=' && len(suffix) > 0 && strings.ContainsRune("!}:\n", rune(suffix[0])) {
+					expressionEnd = i
+				}
 			}
 		case '#':
 			for i < len(src) && src[i] != '\n' {
@@ -229,7 +283,7 @@ func skipPythonField(src string, i, depth int) (int, bool) {
 				delim = triple
 			}
 			if pythonFormatted(src, i) {
-				next, ok := skipPythonFormatted(src, i+len(delim), delim, depth)
+				next, ok := skipPythonFormatted(src, i+len(delim), delim, depth, nil)
 				if !ok {
 					return 0, false
 				}
@@ -353,10 +407,14 @@ func scriptGroups(tokens []scriptToken) (parents, ends []int) {
 }
 
 func scanScript(inv *inventory, file, source string, python bool) {
-	tokens, opaque := scriptTokens(source, python)
+	tokens, opaque := scriptTokens(source, python, 1, func(line int, comment string, standalone bool) {
+		inv.addIgnore(file, line, comment, standalone)
+	})
 	inv.dynamic = inv.dynamic || opaque
-	if python && opaque {
-		inv.incomplete = append(inv.incomplete, file)
+	incomplete := python && opaque
+	markDynamic := func(i int) {
+		inv.dynamic = true
+		incomplete = incomplete || python && tokens[i].field
 	}
 	parents, ends := scriptGroups(tokens)
 	at := func(i int) scriptToken {
@@ -447,12 +505,17 @@ func scanScript(inv *inventory, file, source string, python bool) {
 	readKey := func(i, key int, end string, allowDefault bool) {
 		arg := at(key)
 		next := at(key + 1)
-		if arg.value && (next.is(end) || allowDefault && next.is(",")) {
+		if arg.value && validName(arg.text) && (next.is(end) || allowDefault && next.is(",")) {
 			inv.reference(file, at(i).line, arg.text)
 		} else {
-			inv.dynamic = true
+			markDynamic(i)
 		}
 	}
+	defer func() {
+		if incomplete {
+			inv.incomplete = append(inv.incomplete, file)
+		}
+	}()
 	readIndex := func(start, base, open int) {
 		close := open + 1
 		depth := 1
@@ -471,24 +534,131 @@ func scanScript(inv *inventory, file, source string, python bool) {
 			readKey(base, open+1, "]", false)
 		}
 	}
-	for i := range tokens {
+	identifier := func(i int) bool {
+		tok := at(i)
+		return !tok.value && len(tok.text) > 0 && identifierStart(tok.text[0])
+	}
+	declaration := func(i int) bool {
+		return at(i).is("const") || at(i).is("let") || at(i).is("var")
+	}
+	simpleDestructure := func(open, close int) bool {
+		for i := open + 1; i < close; {
+			key := at(i)
+			if !validName(key.text) {
+				return false
+			}
+			inv.reference(file, key.line, key.text)
+			i++
+			if at(i).is(":") {
+				if !identifier(i + 1) {
+					return false
+				}
+				i += 2
+			}
+			if at(i).is("=") {
+				i++
+				for i < close && !at(i).is(",") {
+					if ends[i] != 0 {
+						i = ends[i]
+					}
+					i++
+				}
+			}
+			if i == close {
+				return true
+			}
+			if !at(i).is(",") {
+				return false
+			}
+			i++
+		}
+		return true
+	}
+	pythonModules := map[string]bool{"os": true}
+	pythonImports := make(map[string]string)
+	type aliasBinding struct {
+		name  string
+		group int
+	}
+	jsAliases := make(map[aliasBinding]bool)
+	jsScope := func(i int) int {
+		for group := parents[i]; group >= 0; group = parents[group] {
+			if at(group).is("{") {
+				return group
+			}
+		}
+		return -1
+	}
+	jsAlias := func(i int) bool {
+		group := jsScope(i)
+		for {
+			if value, exists := jsAliases[aliasBinding{at(i).text, group}]; exists {
+				return value
+			}
+			if group < 0 {
+				return false
+			}
+			group = jsScope(group)
+		}
+	}
+	for i := 0; i < len(tokens); i++ {
 		if python {
 			if at(i - 1).is(".") {
 				continue
 			}
+			if matches(i, "import", "os", "as") && identifier(i+3) {
+				pythonModules[at(i+3).text] = true
+				i += 3
+				continue
+			}
+			if matches(i, "from", "os", "import") {
+				j := i + 3
+				if at(j).is("(") {
+					j++
+				}
+				for identifier(j) || at(j).is("*") {
+					binding := at(j).text
+					if binding == "*" || binding == "getenvb" || binding == "environb" {
+						markDynamic(i)
+					}
+					name := binding
+					j++
+					if at(j).is("as") && identifier(j+1) {
+						name = at(j + 1).text
+						j += 2
+					}
+					if binding == "getenv" || binding == "environ" {
+						pythonImports[name] = binding
+					}
+					if !at(j).is(",") {
+						break
+					}
+					j++
+				}
+				i = j - 1
+				continue
+			}
+			if at(i).value {
+				continue
+			}
+			binding, tail := pythonImports[at(i).text], i+1
+			if pythonModules[at(i).text] && at(i+1).is(".") {
+				binding, tail = at(i+2).text, i+3
+			}
 			switch {
-			case matches(i, "os", ".", "getenv", "("):
-				readKey(i, i+4, ")", true)
-			case matches(i, "os", ".", "environ", ".", "get", "("):
-				readKey(i, i+6, ")", true)
-			case matches(i, "os", ".", "environ", "["):
-				readIndex(i, i, i+3)
-			case matches(i, "os", ".", "getenv"), matches(i, "os", ".", "environ"),
-				matches(i, "os", ".", "environb"), matches(i, "os", ".", "getenvb"),
-				matches(i, "from", "os", "import"), matches(i, "os", "as"):
-				inv.dynamic = true
+			case binding == "getenv" && at(tail).is("("):
+				readKey(i, tail+1, ")", true)
+			case binding == "environ" && matches(tail, ".", "get", "("):
+				readKey(i, tail+3, ")", true)
+			case binding == "environ" && at(tail).is("["):
+				readIndex(i, i, tail)
+			case binding == "getenv", binding == "environ", binding == "getenvb", binding == "environb":
+				markDynamic(i)
 			}
 			continue
+		}
+		if declaration(i) && identifier(i+1) {
+			jsAliases[aliasBinding{at(i + 1).text, jsScope(i + 1)}] = false
 		}
 		start, tail := i, 0
 		switch {
@@ -499,6 +669,11 @@ func scanScript(inv *inventory, file, source string, python bool) {
 			}
 		case matches(i, "import", ".", "meta", ".", "env"):
 			tail = i + 5
+		case identifier(i) && !at(i-1).is(".") && !declaration(i-1) && jsAlias(i):
+			tail = i + 1
+			if at(tail).is("=") {
+				jsAliases[aliasBinding{at(i).text, jsScope(i)}] = false
+			}
 		case matches(i, "process"),
 			matches(i, "import", ".", "meta", "["), matches(i, "import", ".", "meta", "?"),
 			at(i).value && (at(i).text == "node:process" || at(i).text == "process") &&
@@ -507,6 +682,19 @@ func scanScript(inv *inventory, file, source string, python bool) {
 			continue
 		default:
 			continue
+		}
+		endsExpression := at(tail).line == 0 || at(tail).line > at(tail-1).line ||
+			at(tail).is(";") || at(tail).is(",") || at(tail).is("}")
+		if endsExpression && !at(tail).is("[") && !at(tail).is(".") && at(start-1).is("=") {
+			target := start - 2
+			if identifier(target) && declaration(target-1) {
+				jsAliases[aliasBinding{at(target).text, jsScope(target)}] = true
+				continue
+			}
+			if at(target).is("}") && parents[target] >= 0 && declaration(parents[target]-1) &&
+				simpleDestructure(parents[target], target) {
+				continue
+			}
 		}
 		switch {
 		case at(tail).is("["):

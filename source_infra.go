@@ -29,6 +29,7 @@ func infrastructureFile(file string) string {
 }
 
 func scanInfrastructure(inv *inventory, file, kind string, data []byte) error {
+	inv.hashComments(file, string(data), kind != "docker")
 	if kind == "docker" {
 		scanDocker(inv, file, string(data))
 		return nil
@@ -288,10 +289,11 @@ func recordInterpolations(inv *inventory, at location, refs []interpolation) {
 			i++
 			continue
 		}
-		inv.optional[ref.name] = true
+		inv.optional[ref.name] = append(inv.optional[ref.name], at)
 		end := i + 1
 		for end < len(refs) && refs[end].start < ref.end {
-			inv.optional[refs[end].name] = true
+			key := refs[end].name
+			inv.optional[key] = append(inv.optional[key], at)
 			end++
 		}
 		if ref.defaulted && end > i+1 {
@@ -513,15 +515,16 @@ func scanWorkflow(inv *inventory, file string, root *yaml.Node) {
 				body := actionString.ReplaceAllString(node.Value[expression[2]:expression[3]], " ")
 				for _, occurrence := range actionProperty.FindAllStringSubmatch(body, -1) {
 					namespace, name := occurrence[1], occurrence[2]
-					if namespace == "env" && (visible[name] || strings.HasPrefix(name, "GITHUB_") || strings.HasPrefix(name, "RUNNER_")) {
+					if namespace == "secrets" && name == "GITHUB_TOKEN" ||
+						namespace == "env" && (visible[name] || strings.HasPrefix(name, "GITHUB_") || strings.HasPrefix(name, "RUNNER_")) {
 						continue
-					}
-					if namespace != "env" {
-						inv.optional[name] = true
 					}
 					line := node.Line
 					if node.Style == yaml.LiteralStyle {
 						line += 1 + strings.Count(node.Value[:expression[0]], "\n")
+					}
+					if namespace != "env" {
+						inv.optional[name] = append(inv.optional[name], location{file, line})
 					}
 					inv.ciReads = append(inv.ciReads, ciReference{name, namespace, scope, location{file, line}})
 				}
