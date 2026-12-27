@@ -282,7 +282,7 @@ func scan(root string, cfg config, diagnostics io.Writer) (*inventory, error) {
 		case ext == ".go":
 			scanGo(inv, file, data)
 		default:
-			scanScript(inv, file, string(data), ext == ".py")
+			scanScript(inv, file, data)
 		}
 		return nil
 	})

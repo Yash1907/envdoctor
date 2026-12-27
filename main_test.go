@@ -367,7 +367,7 @@ func TestRunReportsLocationsWithoutValues(t *testing.T) {
 func TestDynamicReferencesKeepLiteralFindings(t *testing.T) {
 	tests := map[string]string{
 		"app.js": "const name = 'MAYBE';\nprocess.env[name];\nprocess.env.SURE;\n",
-		"app.ts": "const nested = `process.env.RAW ${`a ${process.env.SURE}`} end`;\n",
+		"app.ts": "const nested = `process.env.RAW ${`a ${process.env.SURE}`} end`;\nprocess.env[key];\n",
 		"app.py": "import os\nos.environ.get('prefix_' + suffix)\nos.getenv('SURE')\n",
 		"app.go": "package app\nimport \"os\"\nvar getter = os.Getenv\nvar known = os.Getenv(\"SURE\")\n",
 	}

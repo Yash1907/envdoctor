@@ -1,711 +1,733 @@
 package main
 
-import "strings"
+import (
+	"bytes"
+	"path/filepath"
+	"strconv"
+	"strings"
 
-type scriptToken struct {
-	text  string
-	line  int
-	value bool
-	field bool
-}
-
-func identifierStart(b byte) bool {
-	return b == '_' || b == '$' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 128
-}
+	sitter "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars/javascript"
+	"github.com/odvcencio/gotreesitter/grammars/python"
+	"github.com/odvcencio/gotreesitter/grammars/tsx"
+	"github.com/odvcencio/gotreesitter/grammars/typescript"
+)
 
 func identifierPart(b byte) bool {
-	return identifierStart(b) || b >= '0' && b <= '9'
+	return b == '_' || b == '$' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b >= 128
 }
 
-func (tok scriptToken) is(s string) bool {
-	return !tok.value && tok.text == s
+type scriptBinding uint8
+
+const (
+	ordinaryBinding scriptBinding = iota
+	jsEnvironment
+	pythonOS
+	pythonEnvironment
+	pythonGetter
+)
+
+type scriptScope struct {
+	parent   *scriptScope
+	names    map[string]scriptBinding
+	function bool
+	class    bool
 }
 
-func scriptTokens(src string, python bool, line int, comment func(int, string, bool)) ([]scriptToken, bool) {
-	var tokens []scriptToken
-	var templates []int
-	opaque := false
-	for i := 0; i < len(src); {
-		start := i
-		b := src[i]
-		if b == '\n' {
-			line++
+func (s *scriptScope) resolve(name string) (scriptBinding, bool) {
+	for ; s != nil; s = s.parent {
+		if binding, ok := s.names[name]; ok {
+			return binding, true
 		}
-		if b <= ' ' {
-			i++
-			continue
-		}
-		if python && b == '#' || !python && (strings.HasPrefix(src[i:], "//") || i == 0 && strings.HasPrefix(src, "#!")) {
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
-			lineStart := strings.LastIndexByte(src[:start], '\n') + 1
-			standalone := strings.TrimSpace(src[lineStart:start]) == ""
-			if python {
-				comment(line, src[start+1:i], standalone)
-			} else if strings.HasPrefix(src[start:i], "//") {
-				comment(line, src[start+2:i], standalone)
-			}
-			continue
-		}
-		if !python && strings.HasPrefix(src[i:], "/*") {
-			end := strings.Index(src[i+2:], "*/")
-			if end < 0 {
-				return tokens, true
-			}
-			i += end + 4
-			line += strings.Count(src[start:i], "\n")
-			continue
-		}
-		if !python && b == '/' && regexPosition(tokens) {
-			if end := regexEnd(src, i); end > i {
-				tokens = append(tokens, scriptToken{line: line, value: true})
-				i = end
-				continue
-			}
-		}
-		if !python && b == '`' {
-			end, interpolated := templateSegment(src, i+1)
-			if end == len(src) {
-				return tokens, true
-			}
-			content := src[i+1 : end]
-			if interpolated || strings.Contains(content, "\\") {
-				content = ""
-			}
-			tokens = append(tokens, scriptToken{text: content, line: line, value: true})
-			i = end + 1
-			if interpolated {
-				opaque = true
-				templates = append(templates, 1)
-				i++
-				tokens = append(tokens, scriptToken{text: "{", line: line})
-			}
-			line += strings.Count(src[start:i], "\n")
-			continue
-		}
-		if len(templates) > 0 {
-			depth := &templates[len(templates)-1]
-			switch b {
-			case '{':
-				(*depth)++
-			case '}':
-				(*depth)--
-				if *depth == 0 {
-					tokens = append(tokens, scriptToken{text: "}", line: line})
-					end, interpolated := templateSegment(src, i+1)
-					if end == len(src) {
-						return tokens, true
-					}
-					i = end + 1
-					if interpolated {
-						*depth = 1
-						i++
-						tokens = append(tokens, scriptToken{text: "{", line: line})
-					} else {
-						templates = templates[:len(templates)-1]
-					}
-					line += strings.Count(src[start:i], "\n")
-					continue
-				}
-			}
-		}
-		if b == '\'' || b == '"' {
-			delim := string(b)
-			if python && strings.HasPrefix(src[i:], strings.Repeat(delim, 3)) {
-				delim = strings.Repeat(delim, 3)
-			}
-			if python && pythonFormatted(src, i) {
-				if len(tokens) > 0 {
-					tokens = tokens[:len(tokens)-1]
-				}
-				var fields []scriptToken
-				fieldOffset, fieldLine := start, line
-				end, ok := skipPythonFormatted(src, i+len(delim), delim, 0, func(from, to int) {
-					fieldLine += strings.Count(src[fieldOffset:from], "\n")
-					fieldOffset = from
-					expr, incomplete := scriptTokens(src[from:to], true, fieldLine, func(line int, text string, standalone bool) {
-						comment(line, text, standalone && line != fieldLine)
-					})
-					opaque = opaque || incomplete || len(expr) == 0
-					fields = append(fields, scriptToken{text: "{", line: fieldLine})
-					for _, token := range expr {
-						token.field = true
-						fields = append(fields, token)
-					}
-					fields = append(fields, scriptToken{text: "}", line: fieldLine})
-				})
-				if !ok {
-					return tokens, true
-				}
-				tokens = append(tokens, scriptToken{line: line, value: true})
-				tokens = append(tokens, fields...)
-				i = end
-				line += strings.Count(src[start:i], "\n")
-				continue
-			}
-			i += len(delim)
-			body := i
-			escaped := false
-			for i < len(src) && !strings.HasPrefix(src[i:], delim) {
-				if src[i] == '\\' {
-					escaped = true
-					i++
-					if i == len(src) {
-						break
-					}
-				}
-				i++
-			}
-			if i == len(src) {
-				return tokens, true
-			}
-			content := src[body:i]
-			if escaped {
-				content = ""
-			}
-			tokens = append(tokens, scriptToken{text: content, line: line, value: true})
-			i += len(delim)
-			line += strings.Count(src[start:i], "\n")
-			continue
-		}
-		i++
-		if identifierPart(b) {
-			for i < len(src) && identifierPart(src[i]) {
-				i++
-			}
-		} else if b == '=' && i < len(src) && (src[i] == '=' || !python && src[i] == '>') {
-			i++
-			if !python && src[i-1] == '=' && i < len(src) && src[i] == '=' {
-				i++
-			}
-		}
-		tokens = append(tokens, scriptToken{text: src[start:i], line: line})
 	}
-	return tokens, opaque
+	return ordinaryBinding, false
 }
 
-func pythonFormatted(src string, quote int) bool {
-	start := quote
-	for start > 0 && identifierPart(src[start-1]) {
-		start--
-	}
-	switch strings.ToLower(src[start:quote]) {
-	case "f", "fr", "rf", "t", "tr", "rt":
-		return true
-	}
-	return false
+type scriptScan struct {
+	inv        *inventory
+	file       string
+	source     []byte
+	lang       *sitter.Language
+	python     bool
+	incomplete bool
 }
 
-// Skip a formatted string or a replacement field's format specifier. A format
-// specifier ends at its closing brace and may contain nested replacement fields.
-func skipPythonFormatted(src string, i int, end string, depth int, field func(int, int)) (int, bool) {
-	for i < len(src) {
-		switch {
-		case strings.HasPrefix(src[i:], end):
-			return i + len(end), true
-		case len(end) == 1 && end != "}" && (src[i] == '\n' || src[i] == '\r'):
-			return 0, false
-		case src[i] == '\\' && i+1 < len(src) && src[i+1] != '{' && src[i+1] != '}':
-			i += 2
-		case src[i] == '{':
-			if end != "}" && strings.HasPrefix(src[i:], "{{") {
-				i += 2
-				continue
+func scanScript(inv *inventory, file string, source []byte) {
+	s := scriptScan{inv: inv, file: file, source: source}
+	switch filepath.Ext(file) {
+	case ".py":
+		s.lang, s.python = python.Language(), true
+	case ".ts", ".mts", ".cts":
+		s.lang = typescript.Language()
+	case ".tsx":
+		s.lang = tsx.Language()
+	default:
+		s.lang = javascript.Language()
+	}
+	tree, err := sitter.NewParser(s.lang).Parse(source)
+	s.incomplete = err != nil || tree == nil
+	if tree != nil {
+		defer tree.Release()
+		if root := tree.RootNode(); root != nil {
+			s.incomplete = s.incomplete || root.HasError() || tree.ParseRuntime().Truncated
+			scope := &scriptScope{names: make(map[string]scriptBinding), function: true}
+			if s.python {
+				scope.names["os"] = pythonOS
+			} else {
+				s.predeclare(root, scope)
 			}
-			next, ok := skipPythonField(src, i+1, depth+1, field)
-			if !ok {
-				return 0, false
-			}
-			i = next
-		case src[i] == '}' && end != "}":
-			if !strings.HasPrefix(src[i:], "}}") {
-				return 0, false
-			}
-			i += 2
-		default:
-			i++
+			s.collectComments(root)
+			s.walk(root, scope, false)
+		} else {
+			s.incomplete = true
 		}
 	}
-	return 0, false
-}
-
-func skipPythonField(src string, i, depth int, field func(int, int)) (int, bool) {
-	if depth > 128 {
-		return 0, false
-	}
-	start, expressionEnd := i, -1
-	var closers []byte
-	emit := func(end int) {
-		if field != nil {
-			if expressionEnd >= 0 {
-				end = expressionEnd
-			}
-			field(start, end)
-		}
-	}
-	for i < len(src) {
-		switch src[i] {
-		case '(', '[', '{':
-			closers = append(closers, map[byte]byte{'(': ')', '[': ']', '{': '}'}[src[i]])
-		case ')', ']', '}':
-			if len(closers) == 0 {
-				if src[i] == '}' {
-					emit(i)
-				}
-				return i + 1, src[i] == '}'
-			}
-			if closers[len(closers)-1] != src[i] {
-				return 0, false
-			}
-			closers = closers[:len(closers)-1]
-		case ':':
-			if len(closers) == 0 {
-				emit(i)
-				return skipPythonFormatted(src, i+1, "}", depth, field)
-			}
-		case '!', '=':
-			if len(closers) == 0 && expressionEnd < 0 {
-				suffix := strings.TrimLeft(src[i+1:], " \t")
-				if src[i] == '!' && !strings.HasPrefix(suffix, "=") ||
-					src[i] == '=' && len(suffix) > 0 && strings.ContainsRune("!}:\n", rune(suffix[0])) {
-					expressionEnd = i
-				}
-			}
-		case '#':
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
-			continue
-		case '\'', '"':
-			delim := string(src[i])
-			if triple := strings.Repeat(delim, 3); strings.HasPrefix(src[i:], triple) {
-				delim = triple
-			}
-			if pythonFormatted(src, i) {
-				next, ok := skipPythonFormatted(src, i+len(delim), delim, depth, nil)
-				if !ok {
-					return 0, false
-				}
-				i = next
-				continue
-			}
-			i += len(delim)
-			for i < len(src) && !strings.HasPrefix(src[i:], delim) {
-				if src[i] == '\\' {
-					i++
-				}
-				i++
-			}
-			i += len(delim)
-			continue
-		}
-		i++
-	}
-	return 0, false
-}
-
-func templateSegment(src string, start int) (end int, interpolated bool) {
-	for i := start; i < len(src); i++ {
-		switch src[i] {
-		case '\\':
-			i++
-		case '`':
-			return i, false
-		case '$':
-			if i+1 < len(src) && src[i+1] == '{' {
-				return i, true
-			}
-		}
-	}
-	return len(src), false
-}
-
-func regexPosition(tokens []scriptToken) bool {
-	if len(tokens) == 0 {
-		return true
-	}
-	last := tokens[len(tokens)-1]
-	if last.value {
-		return false
-	}
-	switch last.text {
-	case "=", "==", "===", "=>", "(", "[", "{", "}", ",", ";", ":", "!", "?", "&", "|", ">", "+", "-", "*", "%", "^", "~",
-		"return", "throw", "case", "yield":
-		return true
-	case ")":
-		depth := 1
-		for i := len(tokens) - 2; i >= 0; i-- {
-			if tokens[i].is(")") {
-				depth++
-			} else if tokens[i].is("(") {
-				depth--
-				if depth == 0 && i > 0 {
-					switch tokens[i-1].text {
-					case "if", "while", "for", "with":
-						return true
-					}
-					return false
-				}
-			}
-		}
-	}
-	return false
-}
-
-func regexEnd(src string, start int) int {
-	inClass := false
-	for i := start + 1; i < len(src) && src[i] != '\n' && src[i] != '\r'; i++ {
-		switch src[i] {
-		case '\\':
-			i++
-		case '[':
-			inClass = true
-		case ']':
-			inClass = false
-		case '/':
-			if !inClass {
-				i++
-				for i < len(src) && identifierPart(src[i]) {
-					i++
-				}
-				return i
-			}
-		}
-	}
-	return start
-}
-
-// Track enclosure for each token and the matching end of each opening token.
-// An unmatched opener has no closing entry.
-func scriptGroups(tokens []scriptToken) (parents, ends []int) {
-	parents = make([]int, len(tokens))
-	ends = make([]int, len(tokens))
-	var openings []int
-	for i, tok := range tokens {
-		parents[i] = -1
-		if n := len(openings); n != 0 {
-			parents[i] = openings[n-1]
-		}
-		if tok.value {
-			continue
-		}
-		switch tok.text {
-		case "(", "[", "{":
-			openings = append(openings, i)
-		case ")", "]", "}":
-			if open := parents[i]; open >= 0 {
-				pair := tokens[open].text + tok.text
-				if pair == "()" || pair == "[]" || pair == "{}" {
-					ends[open] = i
-					openings = openings[:len(openings)-1]
-				}
-			}
-		}
-	}
-	return parents, ends
-}
-
-func scanScript(inv *inventory, file, source string, python bool) {
-	tokens, opaque := scriptTokens(source, python, 1, func(line int, comment string, standalone bool) {
-		inv.addIgnore(file, line, comment, standalone)
-	})
-	inv.dynamic = inv.dynamic || opaque
-	incomplete := python && opaque
-	markDynamic := func(i int) {
+	if s.incomplete {
 		inv.dynamic = true
-		incomplete = incomplete || python && tokens[i].field
+		inv.incomplete = append(inv.incomplete, file)
 	}
-	parents, ends := scriptGroups(tokens)
-	at := func(i int) scriptToken {
-		if i < 0 || i >= len(tokens) {
-			return scriptToken{}
+}
+
+func (s *scriptScan) kind(n *sitter.Node) string {
+	if n == nil {
+		return ""
+	}
+	return n.Type(s.lang)
+}
+
+func (s *scriptScan) field(n *sitter.Node, name string) *sitter.Node {
+	if n == nil {
+		return nil
+	}
+	return n.ChildByFieldName(name, s.lang)
+}
+
+func (s *scriptScan) text(n *sitter.Node) string {
+	if n == nil {
+		return ""
+	}
+	return string(s.source[n.StartByte():n.EndByte()])
+}
+
+func eachScriptChild(n *sitter.Node, visit func(*sitter.Node)) {
+	if n != nil {
+		for i := 0; i < n.NamedChildCount(); i++ {
+			visit(n.NamedChild(i))
 		}
-		return tokens[i]
 	}
-	matches := func(i int, parts ...string) bool {
-		for j, part := range parts {
-			if !at(i + j).is(part) {
-				return false
+}
+
+func (s *scriptScan) reference(n *sitter.Node, key string) {
+	s.inv.reference(s.file, int(n.StartPoint().Row)+1, key)
+}
+
+func (s *scriptScan) dynamic(n *sitter.Node) {
+	s.inv.dynamic = true
+	if s.python {
+		for ; n != nil; n = n.Parent() {
+			if s.kind(n) == "interpolation" {
+				s.incomplete = true
+				break
 			}
+		}
+	}
+}
+
+func (s *scriptScan) literal(n *sitter.Node) string {
+	n = s.unwrap(n)
+	switch s.kind(n) {
+	case "string":
+		for i := 0; i < n.NamedChildCount(); i++ {
+			if s.kind(n.NamedChild(i)) == "interpolation" {
+				return ""
+			}
+		}
+		raw := s.text(n)
+		if s.python {
+			i := strings.IndexAny(raw, "'\"")
+			if i < 0 || strings.ContainsAny(raw[:i], "bBfF") {
+				return ""
+			}
+			prefix := raw[:i]
+			raw = raw[i:]
+			if len(raw) >= 6 && raw[0] == raw[1] && raw[0] == raw[2] {
+				raw = raw[2 : len(raw)-2]
+			}
+			if len(raw) >= 2 && strings.ContainsAny(prefix, "rR") {
+				return raw[1 : len(raw)-1]
+			}
+		}
+		return scriptUnquote(raw)
+	case "template_string":
+		raw := s.text(n)
+		if !strings.Contains(raw, "$"+"{") {
+			return scriptUnquote(raw)
+		}
+	case "concatenated_string":
+		var key strings.Builder
+		for i := 0; i < n.NamedChildCount(); i++ {
+			part := s.literal(n.NamedChild(i))
+			if part == "" {
+				return ""
+			}
+			key.WriteString(part)
+		}
+		return key.String()
+	}
+	return ""
+}
+
+func scriptUnquote(raw string) string {
+	if len(raw) < 2 {
+		return ""
+	}
+	body := raw[1 : len(raw)-1]
+	if !strings.Contains(body, "\\") {
+		return body
+	}
+	var key strings.Builder
+	for body != "" {
+		char, _, rest, err := strconv.UnquoteChar(body, raw[0])
+		if err != nil {
+			return ""
+		}
+		key.WriteRune(char)
+		body = rest
+	}
+	return key.String()
+}
+
+func (s *scriptScan) unwrap(n *sitter.Node) *sitter.Node {
+	for {
+		switch s.kind(n) {
+		case "parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression":
+			var child *sitter.Node
+			eachScriptChild(n, func(part *sitter.Node) {
+				if child == nil && s.kind(part) != "comment" {
+					child = part
+				}
+			})
+			n = child
+		default:
+			return n
+		}
+	}
+}
+
+func (s *scriptScan) binding(n *sitter.Node, scope *scriptScope) scriptBinding {
+	n = s.unwrap(n)
+	switch s.kind(n) {
+	case "identifier":
+		binding, _ := scope.resolve(s.text(n))
+		return binding
+	case "attribute":
+		if s.binding(s.field(n, "object"), scope) == pythonOS {
+			switch s.text(s.field(n, "attribute")) {
+			case "getenv":
+				return pythonGetter
+			case "environ":
+				return pythonEnvironment
+			}
+		}
+	case "member_expression", "subscript_expression":
+		object := s.unwrap(s.field(n, "object"))
+		if s.jsProperty(n) == "env" && (s.isProcess(object, scope) || s.kind(object) == "meta_property") {
+			// meta_property also represents new.target. Only import.meta is an env source.
+			if s.kind(object) != "meta_property" || strings.HasPrefix(s.text(object), "import") {
+				return jsEnvironment
+			}
+		}
+	}
+	return ordinaryBinding
+}
+
+func (s *scriptScan) jsProperty(n *sitter.Node) string {
+	if s.kind(n) == "subscript_expression" {
+		return s.literal(s.field(n, "index"))
+	}
+	return s.text(s.field(n, "property"))
+}
+
+func (s *scriptScan) isProcess(n *sitter.Node, scope *scriptScope) bool {
+	if s.kind(n) == "identifier" && s.text(n) == "process" {
+		_, shadowed := scope.resolve("process")
+		return !shadowed
+	}
+	if s.kind(n) == "member_expression" || s.kind(n) == "subscript_expression" {
+		object := s.unwrap(s.field(n, "object"))
+		base := s.text(object)
+		_, shadowed := scope.resolve(base)
+		return !shadowed && s.kind(object) == "identifier" && (base == "global" || base == "globalThis") && s.jsProperty(n) == "process"
+	}
+	return false
+}
+
+func (s *scriptScan) comment(n *sitter.Node) {
+	raw := s.text(n)
+	if strings.HasPrefix(raw, "//") {
+		raw = raw[2:]
+	} else if strings.HasPrefix(raw, "#") {
+		raw = raw[1:]
+	} else {
+		return
+	}
+	before := s.source[:n.StartByte()]
+	start := bytes.LastIndexByte(before, '\n') + 1
+	s.inv.addIgnore(s.file, int(n.StartPoint().Row)+1, raw, len(bytes.TrimSpace(before[start:])) == 0)
+}
+
+func (s *scriptScan) collectComments(n *sitter.Node) {
+	if s.kind(n) == "comment" {
+		s.comment(n)
+		return
+	}
+	eachScriptChild(n, s.collectComments)
+}
+
+func (s *scriptScan) function(n *sitter.Node) bool {
+	switch s.kind(n) {
+	case "function_declaration", "generator_function_declaration", "function_expression",
+		"generator_function", "arrow_function", "method_definition", "function_definition", "lambda":
+		return true
+	}
+	return false
+}
+
+func (s *scriptScan) block(n *sitter.Node) bool {
+	switch s.kind(n) {
+	case "statement_block", "for_statement", "for_in_statement", "switch_body", "catch_clause":
+		return !s.python
+	case "class_definition":
+		return true
+	}
+	return false
+}
+
+// names walks only binding positions. Computed keys and default expressions
+// are evaluated separately as reads.
+func (s *scriptScan) names(n *sitter.Node, visit func(string)) {
+	switch s.kind(n) {
+	case "identifier", "shorthand_property_identifier_pattern":
+		visit(s.text(n))
+	case "assignment_pattern", "object_assignment_pattern", "assignment", "augmented_assignment":
+		s.names(s.field(n, "left"), visit)
+	case "pair_pattern":
+		s.names(s.field(n, "value"), visit)
+	case "default_parameter", "typed_default_parameter":
+		s.names(s.field(n, "name"), visit)
+	case "required_parameter", "optional_parameter":
+		pattern := s.field(n, "pattern")
+		if pattern == nil {
+			pattern = s.field(n, "name")
+		}
+		s.names(pattern, visit)
+	case "typed_parameter":
+		s.names(n.NamedChild(0), visit)
+	case "as_pattern":
+		s.names(s.field(n, "alias"), visit)
+	case "formal_parameters", "parameters", "lambda_parameters", "array_pattern", "object_pattern",
+		"rest_pattern", "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern",
+		"dictionary_splat_pattern", "as_pattern_target", "parenthesized_expression":
+		eachScriptChild(n, func(child *sitter.Node) { s.names(child, visit) })
+	}
+}
+
+func (s *scriptScan) bindNames(n *sitter.Node, scope *scriptScope) {
+	s.names(n, func(name string) { scope.names[name] = ordinaryBinding })
+}
+
+func (s *scriptScan) predeclare(root *sitter.Node, scope *scriptScope) {
+	var inspect func(*sitter.Node, bool)
+	inspect = func(n *sitter.Node, nestedBlock bool) {
+		kind := s.kind(n)
+		if n != root {
+			switch kind {
+			case "function_declaration", "generator_function_declaration", "class_declaration":
+				if !nestedBlock {
+					s.bindNames(s.field(n, "name"), scope)
+				}
+				return
+			case "function_definition", "class_definition":
+				s.bindNames(s.field(n, "name"), scope)
+				return
+			}
+			if s.function(n) {
+				return
+			}
+			if s.block(n) {
+				if !scope.function {
+					return
+				}
+				nestedBlock = true
+			}
+		}
+		switch kind {
+		case "variable_declarator":
+			isVar := s.kind(n.Parent()) == "variable_declaration"
+			if isVar && scope.function || !isVar && !nestedBlock {
+				s.bindNames(s.field(n, "name"), scope)
+			}
+		case "import_statement", "import_from_statement":
+			if !nestedBlock {
+				if s.python {
+					s.pythonImports(n, func(name string, _ scriptBinding) { scope.names[name] = ordinaryBinding })
+				} else {
+					s.jsImports(n, scope)
+				}
+			}
+		case "assignment", "augmented_assignment", "for_statement":
+			if s.python {
+				s.bindNames(s.field(n, "left"), scope)
+			}
+		case "as_pattern":
+			if s.python {
+				s.bindNames(n, scope)
+			}
+		}
+		eachScriptChild(n, func(child *sitter.Node) { inspect(child, nestedBlock) })
+	}
+	if root != nil {
+		inspect(root, false)
+	}
+}
+
+func (s *scriptScan) jsImports(n *sitter.Node, scope *scriptScope) {
+	var bind func(*sitter.Node)
+	bind = func(n *sitter.Node) {
+		switch s.kind(n) {
+		case "identifier":
+			s.bindNames(n, scope)
+		case "import_specifier":
+			name := s.field(n, "alias")
+			if name == nil {
+				name = s.field(n, "name")
+			}
+			s.bindNames(name, scope)
+		case "import_statement", "import_clause", "named_imports", "namespace_import", "import_require_clause":
+			eachScriptChild(n, bind)
+		}
+	}
+	bind(n)
+}
+
+func (s *scriptScan) pythonImports(n *sitter.Node, bind func(string, scriptBinding)) {
+	module := s.field(n, "module_name")
+	for i := 0; i < n.ChildCount(); i++ {
+		if n.FieldNameForChild(i, s.lang) != "name" {
+			continue
+		}
+		entry := n.Child(i)
+		original := entry
+		if s.kind(entry) == "aliased_import" {
+			original = s.field(entry, "name")
+			entry = s.field(entry, "alias")
+		}
+		name, _, _ := strings.Cut(s.text(entry), ".")
+		if !validName(name) {
+			continue
+		}
+		binding := ordinaryBinding
+		switch {
+		case module == nil && s.text(original) == "os":
+			binding = pythonOS
+		case s.text(module) == "os":
+			switch s.text(original) {
+			case "getenv":
+				binding = pythonGetter
+			case "environ":
+				binding = pythonEnvironment
+			}
+		}
+		bind(name, binding)
+	}
+}
+
+func (s *scriptScan) assignName(name string, scope *scriptScope, binding scriptBinding) {
+	for owner := scope; owner != nil; owner = owner.parent {
+		if _, ok := owner.names[name]; ok {
+			// A nested function may never run. Keep its assignments local to
+			// the scan of that function.
+			owner.names[name] = binding
+			return
+		}
+		if owner.function {
+			scope.names[name] = binding
+			return
+		}
+	}
+}
+
+func (s *scriptScan) walkFunction(n *sitter.Node, outer *scriptScope) {
+	name := s.field(n, "name")
+	kind := s.kind(n)
+	parent := outer
+	if s.python && outer.class {
+		parent = outer.parent
+	}
+	scope := &scriptScope{parent: parent, names: make(map[string]scriptBinding), function: true}
+	if kind != "method_definition" {
+		s.bindNames(name, scope)
+	}
+	params := s.field(n, "parameters")
+	if params == nil {
+		params = s.field(n, "parameter")
+	}
+	s.bindNames(params, scope)
+	body := s.field(n, "body")
+	s.predeclare(body, scope)
+	eachScriptChild(n, func(child *sitter.Node) {
+		switch child {
+		case body:
+			s.walk(child, scope, false)
+		case params:
+			// Python defaults and decorators resolve in the enclosing scope.
+			paramScope := scope
+			if s.python {
+				paramScope = outer
+			}
+			s.walkParameters(child, paramScope)
+		case name:
+			if kind == "method_definition" && s.kind(child) == "computed_property_name" {
+				s.walk(child, outer, false)
+			}
+		default:
+			s.walk(child, outer, false)
+		}
+	})
+	if kind == "function_definition" {
+		s.bindNames(name, outer)
+	}
+}
+
+func (s *scriptScan) walkParameters(n *sitter.Node, scope *scriptScope) {
+	switch s.kind(n) {
+	case "identifier", "type_annotation", "type":
+		return
+	case "parameters", "formal_parameters", "lambda_parameters":
+		eachScriptChild(n, func(child *sitter.Node) { s.walkParameters(child, scope) })
+	default:
+		s.walk(n, scope, true)
+	}
+}
+
+func (s *scriptScan) destructure(n *sitter.Node) {
+	if s.kind(n) != "object_pattern" {
+		s.dynamic(n)
+		return
+	}
+	eachScriptChild(n, func(child *sitter.Node) {
+		var key *sitter.Node
+		switch s.kind(child) {
+		case "shorthand_property_identifier_pattern":
+			key = child
+		case "object_assignment_pattern":
+			key = s.field(child, "left")
+		case "pair_pattern":
+			key = s.field(child, "key")
+		case "comment":
+			return
+		}
+		switch s.kind(key) {
+		case "property_identifier", "shorthand_property_identifier_pattern", "identifier":
+			s.reference(key, s.text(key))
+		case "string":
+			s.reference(key, s.literal(key))
+		case "computed_property_name":
+			s.reference(key, s.literal(key.NamedChild(0)))
+		default:
+			s.dynamic(child)
+		}
+	})
+}
+
+func (s *scriptScan) writeAssignment(n *sitter.Node, scope *scriptScope) {
+	target, value := s.field(n, "left"), s.field(n, "right")
+	declaration := s.kind(n) == "variable_declarator"
+	if declaration {
+		target, value = s.field(n, "name"), s.field(n, "value")
+	}
+	binding := s.binding(value, scope)
+	if binding != jsEnvironment {
+		s.walk(value, scope, false)
+	}
+	if binding == jsEnvironment && s.kind(target) != "identifier" {
+		s.destructure(target)
+	}
+	s.walk(target, scope, true)
+	if declaration && s.kind(n.Parent()) != "variable_declaration" {
+		s.bindNames(target, scope)
+		if binding == jsEnvironment && s.kind(target) == "identifier" {
+			scope.names[s.text(target)] = binding
+		}
+		return
+	}
+	s.names(target, func(name string) {
+		if s.kind(target) != "identifier" {
+			binding = ordinaryBinding
+		}
+		if s.python {
+			scope.names[name] = ordinaryBinding
+		} else {
+			s.assignName(name, scope, binding)
+		}
+	})
+}
+
+func (s *scriptScan) walk(n *sitter.Node, scope *scriptScope, write bool) {
+	if n == nil || n.IsMissing() {
+		return
+	}
+	if s.function(n) {
+		s.walkFunction(n, scope)
+		return
+	}
+	kind := s.kind(n)
+	if s.block(n) {
+		outer := scope
+		scope = &scriptScope{parent: outer, names: make(map[string]scriptBinding)}
+		if kind == "class_definition" {
+			scope.class = true
+			s.bindNames(s.field(n, "name"), outer)
+		}
+		if kind == "catch_clause" {
+			s.bindNames(s.field(n, "parameter"), scope)
+		}
+		if !s.python {
+			s.predeclare(n, scope)
+		}
+	}
+	switch kind {
+	case "comment":
+		return
+	case "import_statement", "import_from_statement":
+		if s.python {
+			s.pythonImports(n, func(name string, binding scriptBinding) { scope.names[name] = binding })
+		} else if source := s.literal(s.field(n, "source")); source == "process" || source == "node:process" {
+			s.dynamic(n)
+		}
+		return
+	case "variable_declarator", "assignment_expression", "assignment":
+		s.writeAssignment(n, scope)
+		return
+	case "augmented_assignment", "augmented_assignment_expression", "update_expression":
+		eachScriptChild(n, func(child *sitter.Node) { s.walk(child, scope, false) })
+		target := s.field(n, "left")
+		if target == nil {
+			target = s.field(n, "argument")
+		}
+		if s.kind(target) == "identifier" {
+			s.assignName(s.text(target), scope, ordinaryBinding)
+		}
+		return
+	case "delete_statement":
+		write = true
+	case "unary_expression":
+		write = s.text(s.field(n, "operator")) == "delete"
+	case "assignment_pattern", "object_assignment_pattern":
+		s.walk(s.field(n, "right"), scope, false)
+		s.walk(s.field(n, "left"), scope, write)
+		return
+	case "pair_pattern":
+		s.walk(s.field(n, "key"), scope, false)
+		s.walk(s.field(n, "value"), scope, write)
+		return
+	case "default_parameter", "typed_default_parameter", "required_parameter", "optional_parameter":
+		s.walk(s.field(n, "value"), scope, false)
+		return
+	case "member_expression", "subscript_expression", "subscript":
+		if s.walkAccess(n, scope, write) {
+			return
+		}
+		write = false
+	case "attribute":
+		if !write {
+			switch s.binding(n, scope) {
+			case pythonGetter, pythonEnvironment:
+				s.dynamic(n)
+				return
+			}
+		}
+		write = false
+	case "call", "call_expression":
+		if s.walkCall(n, scope) {
+			return
+		}
+		write = false
+	case "identifier":
+		if !write && s.binding(n, scope) > ordinaryBinding && s.binding(n, scope) != pythonOS {
+			s.dynamic(n)
+		}
+		return
+	case "type_annotation", "type_arguments", "type_parameters", "interface_declaration", "type_alias_declaration":
+		return
+	}
+	eachScriptChild(n, func(child *sitter.Node) { s.walk(child, scope, write) })
+}
+
+func (s *scriptScan) walkAccess(n *sitter.Node, scope *scriptScope, write bool) bool {
+	if s.binding(n, scope) == jsEnvironment {
+		if !write {
+			s.dynamic(n)
 		}
 		return true
 	}
-	sequenceWrite := func(start, end int) bool {
-		for {
-			parent := parents[start]
-			if python && parent < 0 {
-				// An unparenthesized target list can only continue after a comma.
-				if !at(end).is(",") {
-					return false
-				}
-				for j := end + 1; j < len(tokens) && at(j).line == at(end).line && !at(j).is(";"); j++ {
-					if at(j).is("lambda") {
-						// A lambda is a value, and its parameter defaults can contain "=".
-						return false
-					}
-					if at(j).is("=") {
-						return true
-					}
-					if ends[j] != 0 {
-						j = ends[j]
-					}
-				}
-				return false
-			}
-			if parent < 0 || ends[parent] == 0 {
-				return false
-			}
-			open, close := at(parent), ends[parent]
-			if end != close && !at(end).is(",") {
-				return false
-			}
-			if !python && matches(start-3, ".", ".", ".") {
-				start -= 3
-			} else if python && at(start-1).is("*") {
-				start--
-			}
-			if start != parent+1 && !at(start-1).is(",") &&
-				!(!python && open.is("{") && at(start-1).is(":")) {
-				return false
-			}
-			if python && open.is("{") {
-				return false
-			}
-			// Distinguish a grouping or pattern from a call or subscript.
-			before := at(parent - 1)
-			if (open.is("(") || open.is("[")) && (!python || before.line == open.line) &&
-				(before.value || before.is(")") || before.is("]") ||
-					len(before.text) > 0 && identifierPart(before.text[0])) {
-				return false
-			}
-			if at(close + 1).is("=") {
-				return true
-			}
-			start, end = parent, close+1
-		}
-	}
-	writeOnly := func(start, end int) bool {
-		for at(start-1).is("(") && at(end).is(")") {
-			start--
-			end++
-		}
-		if at(end).is("=") {
-			return true
-		}
-		if at(end).is(".") || at(end).is("[") || at(end).is("(") || matches(end, "?", ".") ||
-			!python && (matches(end, "+", "+") || matches(end, "-", "-")) {
+	if s.kind(n) == "subscript" {
+		if s.binding(s.field(n, "value"), scope) != pythonEnvironment {
 			return false
 		}
-		if python {
-			return at(start-1).is("del") || sequenceWrite(start, end)
+		index := s.field(n, "subscript")
+		if !write {
+			s.referenceKey(n, index)
 		}
-		return at(start-1).is("delete") && !at(start-2).is(".") || sequenceWrite(start, end)
-	}
-	readKey := func(i, key int, end string, allowDefault bool) {
-		arg := at(key)
-		next := at(key + 1)
-		if arg.value && validName(arg.text) && (next.is(end) || allowDefault && next.is(",")) {
-			inv.reference(file, at(i).line, arg.text)
-		} else {
-			markDynamic(i)
-		}
-	}
-	defer func() {
-		if incomplete {
-			inv.incomplete = append(inv.incomplete, file)
-		}
-	}()
-	readIndex := func(start, base, open int) {
-		close := open + 1
-		depth := 1
-		for close < len(tokens) {
-			if at(close).is("[") {
-				depth++
-			} else if at(close).is("]") {
-				depth--
-				if depth == 0 {
-					break
-				}
-			}
-			close++
-		}
-		if close == len(tokens) || !writeOnly(start, close+1) {
-			readKey(base, open+1, "]", false)
-		}
-	}
-	identifier := func(i int) bool {
-		tok := at(i)
-		return !tok.value && len(tok.text) > 0 && identifierStart(tok.text[0])
-	}
-	declaration := func(i int) bool {
-		return at(i).is("const") || at(i).is("let") || at(i).is("var")
-	}
-	simpleDestructure := func(open, close int) bool {
-		for i := open + 1; i < close; {
-			key := at(i)
-			if !validName(key.text) {
-				return false
-			}
-			inv.reference(file, key.line, key.text)
-			i++
-			if at(i).is(":") {
-				if !identifier(i + 1) {
-					return false
-				}
-				i += 2
-			}
-			if at(i).is("=") {
-				i++
-				for i < close && !at(i).is(",") {
-					if ends[i] != 0 {
-						i = ends[i]
-					}
-					i++
-				}
-			}
-			if i == close {
-				return true
-			}
-			if !at(i).is(",") {
-				return false
-			}
-			i++
-		}
+		s.walk(index, scope, false)
 		return true
 	}
-	pythonModules := map[string]bool{"os": true}
-	pythonImports := make(map[string]string)
-	type aliasBinding struct {
-		name  string
-		group int
+	if s.binding(s.field(n, "object"), scope) != jsEnvironment {
+		return false
 	}
-	jsAliases := make(map[aliasBinding]bool)
-	jsScope := func(i int) int {
-		for group := parents[i]; group >= 0; group = parents[group] {
-			if at(group).is("{") {
-				return group
-			}
-		}
-		return -1
-	}
-	jsAlias := func(i int) bool {
-		group := jsScope(i)
-		for {
-			if value, exists := jsAliases[aliasBinding{at(i).text, group}]; exists {
-				return value
-			}
-			if group < 0 {
-				return false
-			}
-			group = jsScope(group)
+	if !write {
+		name := s.jsProperty(n)
+		if validName(name) {
+			s.reference(n, name)
+		} else {
+			s.dynamic(n)
 		}
 	}
-	for i := 0; i < len(tokens); i++ {
-		if python {
-			if at(i - 1).is(".") {
-				continue
-			}
-			if matches(i, "import", "os", "as") && identifier(i+3) {
-				pythonModules[at(i+3).text] = true
-				i += 3
-				continue
-			}
-			if matches(i, "from", "os", "import") {
-				j := i + 3
-				if at(j).is("(") {
-					j++
-				}
-				for identifier(j) || at(j).is("*") {
-					binding := at(j).text
-					if binding == "*" || binding == "getenvb" || binding == "environb" {
-						markDynamic(i)
-					}
-					name := binding
-					j++
-					if at(j).is("as") && identifier(j+1) {
-						name = at(j + 1).text
-						j += 2
-					}
-					if binding == "getenv" || binding == "environ" {
-						pythonImports[name] = binding
-					}
-					if !at(j).is(",") {
-						break
-					}
-					j++
-				}
-				i = j - 1
-				continue
-			}
-			if at(i).value {
-				continue
-			}
-			binding, tail := pythonImports[at(i).text], i+1
-			if pythonModules[at(i).text] && at(i+1).is(".") {
-				binding, tail = at(i+2).text, i+3
-			}
-			switch {
-			case binding == "getenv" && at(tail).is("("):
-				readKey(i, tail+1, ")", true)
-			case binding == "environ" && matches(tail, ".", "get", "("):
-				readKey(i, tail+3, ")", true)
-			case binding == "environ" && at(tail).is("["):
-				readIndex(i, i, tail)
-			case binding == "getenv", binding == "environ", binding == "getenvb", binding == "environb":
-				markDynamic(i)
-			}
-			continue
-		}
-		if declaration(i) && identifier(i+1) {
-			jsAliases[aliasBinding{at(i + 1).text, jsScope(i + 1)}] = false
-		}
-		start, tail := i, 0
-		switch {
-		case matches(i, "process", ".", "env") && (!at(i-1).is(".") || at(i-2).is("globalThis") || at(i-2).is("global")):
-			tail = i + 3
-			if at(i - 1).is(".") {
-				start = i - 2
-			}
-		case matches(i, "import", ".", "meta", ".", "env"):
-			tail = i + 5
-		case identifier(i) && !at(i-1).is(".") && !declaration(i-1) && jsAlias(i):
-			tail = i + 1
-			if at(tail).is("=") {
-				jsAliases[aliasBinding{at(i).text, jsScope(i)}] = false
-			}
-		case matches(i, "process"),
-			matches(i, "import", ".", "meta", "["), matches(i, "import", ".", "meta", "?"),
-			at(i).value && (at(i).text == "node:process" || at(i).text == "process") &&
-				(at(i-1).is("from") || at(i-1).is("import") || matches(i-2, "require", "(") || matches(i-2, "import", "(")):
-			inv.dynamic = true
-			continue
-		default:
-			continue
-		}
-		endsExpression := at(tail).line == 0 || at(tail).line > at(tail-1).line ||
-			at(tail).is(";") || at(tail).is(",") || at(tail).is("}")
-		if endsExpression && !at(tail).is("[") && !at(tail).is(".") && at(start-1).is("=") {
-			target := start - 2
-			if identifier(target) && declaration(target-1) {
-				jsAliases[aliasBinding{at(target).text, jsScope(target)}] = true
-				continue
-			}
-			if at(target).is("}") && parents[target] >= 0 && declaration(parents[target]-1) &&
-				simpleDestructure(parents[target], target) {
-				continue
-			}
-		}
-		switch {
-		case at(tail).is("["):
-			readIndex(start, i, tail)
-		case at(tail).is(".") && !at(tail+1).value && len(at(tail+1).text) > 0 &&
-			identifierStart(at(tail + 1).text[0]):
-			if !writeOnly(start, tail+2) {
-				inv.reference(file, at(i).line, at(tail+1).text)
-			}
-		default:
-			inv.dynamic = true
-		}
+	s.walk(s.field(n, "index"), scope, false)
+	return true
+}
+
+func (s *scriptScan) referenceKey(n, key *sitter.Node) {
+	if name := s.literal(key); validName(name) {
+		s.reference(n, name)
+	} else {
+		s.dynamic(n)
 	}
+}
+
+func (s *scriptScan) walkCall(n *sitter.Node, scope *scriptScope) bool {
+	fn := s.unwrap(s.field(n, "function"))
+	if !s.python {
+		return false
+	}
+	if s.binding(fn, scope) != pythonGetter &&
+		!(s.kind(fn) == "attribute" && s.text(s.field(fn, "attribute")) == "get" &&
+			s.binding(s.field(fn, "object"), scope) == pythonEnvironment) {
+		return false
+	}
+	args := s.field(n, "arguments")
+	var key *sitter.Node
+	eachScriptChild(args, func(arg *sitter.Node) {
+		if s.kind(arg) == "comment" {
+			return
+		}
+		if key == nil && s.kind(arg) != "keyword_argument" {
+			key = arg
+		} else if s.kind(arg) == "keyword_argument" && s.text(s.field(arg, "name")) == "key" {
+			key = s.field(arg, "value")
+		}
+		s.walk(arg, scope, false)
+	})
+	s.referenceKey(n, key)
+	return true
 }

@@ -94,8 +94,8 @@ Use `# envdoctor:ignore` for Python, dotenv, Docker, Compose, and GitHub Actions
 | Files | Recognized inputs |
 | --- | --- |
 | Dotenv | `.env`, `.env.example`, `.env.local`, `.env.development`, `.env.production`, `.env.test`, `.env.*.example`, and `.env.sample`. Repeated declarations in a file produce a warning. |
-| JavaScript and TypeScript | Literal property and bracket reads on `process.env` and `import.meta.env`, plus simple local aliases (`const env = process.env`) and simple object destructuring (`const { A, B: alias, C = "fallback" } = process.env`). |
-| Python | Literal reads via `os.getenv`, `os.environ.get`, and `os.environ[...]`, `import os as <alias>`, `from os import getenv, environ` (with optional aliases), and literal reads inside f-string replacement expressions. |
+| JavaScript and TypeScript | Pure-Go tree-sitter parsers for JS, JSX, TS, and TSX. Finds literal property and bracket reads on `process.env`, including `global` and `globalThis`, and `import.meta.env`. Follows local aliases and object destructuring, including renamed, nested, and defaulted bindings. JSX and template expressions are scanned as code. |
+| Python | A pure-Go tree-sitter parser finds literal reads via `os.getenv`, `os.environ.get`, and `os.environ[...]`. It follows `import os` and `from os import getenv, environ` aliases, respects function-local shadowing, and scans f-string replacement expressions. |
 | Go | Literal reads via `os.Getenv` and `os.LookupEnv`, including named imports of `os`. |
 | Docker | `ENV` and `ARG` declarations and interpolations (including fallback/alternate operators) in `Dockerfile`, `Dockerfile.*`, and `*.Dockerfile`. |
 | Compose | Service `environment` mappings (including explicit empty values) and lists in `compose.yml`, `compose.yaml`, `docker-compose.yml`, and `docker-compose.yaml`. |
@@ -121,8 +121,8 @@ Place this in `.envdoctor.json` at the scan root. List directories and extra dot
 
 ## Limits
 
-- JavaScript, TypeScript, and Python use token matching rather than full AST parsers. Complex bindings, wrappers, JSX, and shadowed names can affect results.
-- Recognized dynamic access suppresses potentially unused findings while still reporting known missing literals. Unparseable Python f-strings, Go syntax errors, oversized files, and cyclic or unresolvable YAML merges make the scan incomplete (exit 2) and block `--sync-example`.
+- JavaScript, TypeScript, and Python alias tracking is local to each file. The scanner follows straight-line assignments and lexical scopes. Aliases that depend on control flow, wrapper calls, or imports across files can affect results.
+- Recognized dynamic access suppresses potentially unused findings while still reporting known missing literals. Syntax errors in JavaScript, TypeScript, Python, or Go, unresolved environment keys inside Python f-strings, oversized files, and cyclic or unresolvable YAML merges make the scan incomplete (exit 2) and block `--sync-example`. The scanner still reports literal reads it can recover from a malformed file.
 - The scanner has limited coverage of complex Docker syntax, advanced shell expansions, and shell scripts. Other runtime-injected names may appear as missing unless declared or ignored. Treat potentially unused findings as leads to verify before removing declarations.
 
 See the [security policy](SECURITY.md) for private reporting instructions.
