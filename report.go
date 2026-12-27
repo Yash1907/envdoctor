@@ -102,6 +102,24 @@ func (inv *inventory) usedInScope(at location, reads []location) bool {
 	return false
 }
 
+func providedByRuntime(name string) bool {
+	switch name {
+	case "PATH", "HOME", "USER", "SHELL", "PWD", "TERM", "TMPDIR", "TEMP", "TMP", "CI", "NODE_ENV",
+		"GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
+		"GITHUB_WORKSPACE", "GITHUB_SHA", "GITHUB_REF", "GITHUB_REPOSITORY", "GITHUB_RUN_ID":
+		return true
+	}
+	return false
+}
+
+func consumedByRuntime(name string) bool {
+	switch name {
+	case "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "UV_COMPILE_BYTECODE", "UV_LINK_MODE":
+		return true
+	}
+	return false
+}
+
 func (inv *inventory) findings(ignores []string) []finding {
 	ignore := make(map[string]bool)
 	for _, key := range ignores {
@@ -109,7 +127,7 @@ func (inv *inventory) findings(ignores []string) []finding {
 	}
 	all := inv.issues
 	for name, uses := range inv.used {
-		if !ignore[name] {
+		if !ignore[name] && !providedByRuntime(name) {
 			for _, at := range uses {
 				if inv.declared(name, at, false) {
 					continue
@@ -126,7 +144,7 @@ func (inv *inventory) findings(ignores []string) []finding {
 			if branch.alternate || branch.defaulted && !unavailableFallback[i] {
 				continue
 			}
-			if inv.declared(branch.name, read.at, true) {
+			if providedByRuntime(branch.name) || inv.declared(branch.name, read.at, true) {
 				continue
 			}
 			if branch.parent >= 0 {
@@ -137,7 +155,8 @@ func (inv *inventory) findings(ignores []string) []finding {
 		}
 	}
 	for _, use := range inv.ciReads {
-		if use.namespace != "env" && inv.declared(use.name, use.at, false) {
+		if use.namespace == "env" && providedByRuntime(use.name) ||
+			use.namespace != "env" && inv.declared(use.name, use.at, false) {
 			continue
 		}
 		f := newFinding("ci-undocumented", use.name, use.at)
@@ -148,7 +167,7 @@ func (inv *inventory) findings(ignores []string) []finding {
 		all = append(all, f)
 	}
 	for name, definitions := range inv.defined {
-		if !ignore[name] {
+		if !ignore[name] && !consumedByRuntime(name) {
 			for _, at := range definitions {
 				scope := inv.packages[at.file]
 				if scope == "" && inv.dynamic || inv.dynamicPackages[scope] ||

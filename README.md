@@ -27,6 +27,8 @@ warning   drift               API_PORT      "compose.yml":9   default differs fr
 
 **From a published release**, download the GoReleaser archive for Linux, macOS, or Windows and your CPU architecture (amd64 or arm64). Verify it against `checksums.txt`, extract it, and put the binary on `PATH`.
 
+**Homebrew.** Once `v0.1.0` and the tap are published, run `brew install Yash1907/tap/envdoctor`.
+
 **Pre-commit.** Add the following to `.pre-commit-config.yaml`, then run `pre-commit install`. Replace the example repository and tag with the published coordinates. The hook scans the repository root on every invocation.
 
 ```yaml
@@ -61,6 +63,7 @@ The action also accepts `config` for an explicit configuration file. Paths are r
 | `--no-color` | Disable ANSI colors in terminal tables. The `NO_COLOR` environment variable also disables colors. |
 | `--ci` | Disable ANSI colors for CI logs. Findings exit with code 1 in regular and CI runs. |
 | `--ignore NAME1,NAME2` | Ignore findings for these names. Repeat the flag to add more names. |
+| `--skip-tests` | Skip `test/`, `tests/`, and `__tests__/` directories at any depth and source files matching `*_test.go`, `*.test.*`, or `*.spec.*`. |
 | `--config path` | Read a JSON config file. Defaults to `.envdoctor.json` in the scan root when present. An explicit relative path is resolved from the working directory. |
 | `--version` | Print the version and exit. |
 
@@ -100,6 +103,10 @@ Use `# envdoctor:ignore` for Python, dotenv, Docker, Compose, and GitHub Actions
 
 The scanner skips symlinks and common dependency and build directories. A matching file larger than 2 MiB is skipped and makes the scan incomplete (exit 2). Drift compares HMAC-SHA256 fingerprints of literal defaults across `.env.example`, Dockerfiles, and Compose; local `.env` values are excluded from drift and never retained in raw form.
 
+These exact names are exempt from `missing` findings: `PATH`, `HOME`, `USER`, `SHELL`, `PWD`, `TERM`, `TMPDIR`, `TEMP`, `TMP`, `CI`, `NODE_ENV`, `GITHUB_STEP_SUMMARY`, `GITHUB_ACTIONS`, `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_WORKSPACE`, `GITHUB_SHA`, `GITHUB_REF`, `GITHUB_REPOSITORY`, and `GITHUB_RUN_ID`.
+
+The runtime consumes `PYTHONUNBUFFERED`, `PYTHONDONTWRITEBYTECODE`, `UV_COMPILE_BYTECODE`, and `UV_LINK_MODE` directly, so these names are exempt from `potentially-unused`. Drift and duplicate checks still apply to explicitly declared names.
+
 ## Configuration
 
 Place this in `.envdoctor.json` at the scan root. List directories and extra dotenv files by basename or by path relative to the scan root.
@@ -116,6 +123,6 @@ Place this in `.envdoctor.json` at the scan root. List directories and extra dot
 
 - JavaScript, TypeScript, and Python use token matching rather than full AST parsers. Complex bindings, wrappers, JSX, and shadowed names can affect results.
 - Recognized dynamic access suppresses potentially unused findings while still reporting known missing literals. Unparseable Python f-strings, Go syntax errors, oversized files, and cyclic or unresolvable YAML merges make the scan incomplete (exit 2) and block `--sync-example`.
-- Complex Docker syntax, advanced shell expansion operators, shell scripts, and runtime-injected variables (such as `CI` or `GITHUB_STEP_SUMMARY`) may appear as missing unless declared or ignored. Treat potentially unused findings as leads to verify before removing declarations.
+- The scanner has limited coverage of complex Docker syntax, advanced shell expansions, and shell scripts. Other runtime-injected names may appear as missing unless declared or ignored. Treat potentially unused findings as leads to verify before removing declarations.
 
 See the [security policy](SECURITY.md) for private reporting instructions.

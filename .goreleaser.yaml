@@ -17,3 +17,15 @@ archives:
 checksum:
   name_template: checksums.txt
   algorithm: sha256
+
+homebrew_casks:
+  - name: envdoctor
+    binaries:
+      - envdoctor
+    repository:
+      owner: Yash1907
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/Yash1907/envdoctor"
+    description: "Check environment variable consistency"
+    skip_upload: auto

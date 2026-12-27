@@ -46,6 +46,7 @@ type config struct {
 	SkipDirs      []string `json:"skip_dirs"`
 	ExtraEnvFiles []string `json:"extra_env_files"`
 	packageScope  bool
+	skipTests     bool
 }
 
 func validName(name string) bool {
@@ -197,6 +198,10 @@ func scan(root string, cfg config, diagnostics io.Writer) (*inventory, error) {
 				return filepath.SkipDir
 			}
 			switch entry.Name() {
+			case "test", "tests", "__tests__":
+				if cfg.skipTests && path != root {
+					return filepath.SkipDir
+				}
 			case ".git", ".hg", ".svn", "node_modules", "vendor", ".venv", "venv", "__pycache__", "dist", "build":
 				if path != root {
 					return filepath.SkipDir
@@ -226,6 +231,9 @@ func scan(root string, cfg config, diagnostics io.Writer) (*inventory, error) {
 		ext := filepath.Ext(path)
 		isDotenv := dotenvFile(entry.Name()) || matchesPath(cfg.ExtraEnvFiles, file)
 		infra := infrastructureFile(file)
+		if cfg.skipTests && !isDotenv && infra == "" && isTestFile(entry.Name()) {
+			return nil
+		}
 		switch ext {
 		case ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py", ".go":
 		default:
@@ -289,6 +297,11 @@ func dotenvFile(name string) bool {
 	return strings.HasPrefix(name, ".env.") && strings.HasSuffix(name, ".example")
 }
 
+func isTestFile(name string) bool {
+	return strings.HasSuffix(name, "_test.go") ||
+		strings.Contains(name, ".test.") || strings.Contains(name, ".spec.")
+}
+
 func run(args []string, out, diagnostics io.Writer) int {
 	flags := flag.NewFlagSet("envdoctor", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -296,6 +309,7 @@ func run(args []string, out, diagnostics io.Writer) int {
 	format := flags.String("format", "text", "text, table, json, github, or sarif")
 	scope := flags.String("scope", "global", "declaration scope: global or package")
 	syncExample := flags.Bool("sync-example", false, "append missing names to the root .env.example")
+	skipTests := flags.Bool("skip-tests", false, "skip common test files and directories")
 	noColor := flags.Bool("no-color", false, "disable ANSI colors")
 	ci := flags.Bool("ci", false, "disable ANSI colors for CI")
 	configPath := flags.String("config", "", "configuration file")
@@ -357,6 +371,7 @@ func run(args []string, out, diagnostics io.Writer) int {
 		return 2
 	}
 	cfg.packageScope = *scope == "package"
+	cfg.skipTests = *skipTests
 	inv, err := scan(root, cfg, diagnostics)
 	if err != nil {
 		fmt.Fprintln(diagnostics, err)

@@ -9,6 +9,51 @@ import (
 	"testing"
 )
 
+func TestRuntimeProvidedNames(t *testing.T) {
+	root := project(t, map[string]string{
+		"app.js": "process.env.CI; process.env.NODE_ENV; process.env.PATH; process.env.GITHUB_STEP_SUMMARY; " +
+			"process.env.CI_CUSTOM; process.env.API_KEY;\n",
+		"compose.yml":                "services:\n  app:\n    environment:\n      - BIN_DIR=${HOME_FALLBACK:-${HOME}}\n",
+		".github/workflows/test.yml": "env:\n  A: ${{ env.CI }}\n  B: ${{ vars.CI }}\n",
+	})
+	var out, diagnostics bytes.Buffer
+	code := run([]string{root}, &out, &diagnostics)
+	want := "missing API_KEY \"app.js\":1\nmissing CI_CUSTOM \"app.js\":1\n" +
+		"ci-undocumented CI \".github/workflows/test.yml\":3 CI variable is not documented in the scanned declarations (workflow vars)\n" +
+		"potentially-unused BIN_DIR \"compose.yml\":4\n"
+	if code != 1 || diagnostics.Len() != 0 || out.String() != want {
+		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+}
+
+func TestSkipTestsKeepsProductionSourcesAndDotenv(t *testing.T) {
+	root := project(t, map[string]string{
+		"app.ts":                  "process.env.PRODUCTION; process.env.TEST_CONFIG; process.env.TEST_EXAMPLE;\n",
+		"app.test.ts":             "process.env.TS_TEST;\n",
+		"app.spec.js":             "process.env.JS_SPEC;\n",
+		"app_test.go":             "package app\nimport \"os\"\nvar testValue = os.Getenv(\"GO_TEST\")\n",
+		"test/app.py":             "import os\nos.getenv('PY_TEST')\n",
+		"pkg/tests/app.js":        "process.env.NESTED_TEST;\n",
+		"pkg/__tests__/helper.js": "process.env.JS_HELPER;\n",
+		".env.test":               "TEST_CONFIG=\n",
+		".env.test.example":       "TEST_EXAMPLE=\n",
+	})
+	var out, diagnostics bytes.Buffer
+	if code := run([]string{root}, &out, &diagnostics); code != 1 || diagnostics.Len() != 0 {
+		t.Fatalf("default scan code=%d, stderr=%q", code, &diagnostics)
+	}
+	for _, name := range []string{"TS_TEST", "JS_SPEC", "GO_TEST", "PY_TEST", "NESTED_TEST", "JS_HELPER"} {
+		if !strings.Contains(out.String(), "missing "+name+" ") {
+			t.Errorf("default scan did not report %s", name)
+		}
+	}
+	out.Reset()
+	code := run([]string{"--skip-tests", root}, &out, &diagnostics)
+	if code != 1 || diagnostics.Len() != 0 || out.String() != "missing PRODUCTION \"app.ts\":1\n" {
+		t.Fatalf("filtered scan code=%d, stdout=%q, stderr=%q", code, &out, &diagnostics)
+	}
+}
+
 func TestScriptAliasesAndFormattedExpressions(t *testing.T) {
 	root := project(t, map[string]string{
 		"app.ts": `const env = process.env;

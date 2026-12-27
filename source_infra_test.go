@@ -11,6 +11,33 @@ import (
 	"testing"
 )
 
+func TestRuntimeConsumedFlagsStillReportDriftAndDuplicates(t *testing.T) {
+	root := project(t, map[string]string{
+		"Dockerfile":   "ENV PYTHONUNBUFFERED=1 UV_COMPILE_BYTECODE=1 UV_NO_DEV=1 UV_LINK_MODE=copy UV_LINK_MODE_CUSTOM=copy PATH=/bin\n",
+		".env.example": "UV_NO_DEV=0\nUV_LINK_MODE=link\nPATH=/usr/bin\n",
+		".env":         "UV_LINK_MODE=\nUV_LINK_MODE=\nPATH=\nPATH=\n",
+	})
+	var out, diagnostics bytes.Buffer
+	code := run([]string{"--format", "json", root}, &out, &diagnostics)
+	var findings []finding
+	if code != 1 || diagnostics.Len() != 0 || json.Unmarshal(out.Bytes(), &findings) != nil {
+		t.Fatalf("code=%d, stderr=%q", code, &diagnostics)
+	}
+	seen := make(map[string]bool)
+	for _, f := range findings {
+		if f.Kind == "potentially-unused" && (f.Name == "PYTHONUNBUFFERED" || f.Name == "UV_COMPILE_BYTECODE" || f.Name == "UV_LINK_MODE") {
+			t.Errorf("unexpected unused warning for %s", f.Name)
+		}
+		seen[f.Kind+" "+f.Name] = true
+	}
+	for _, want := range []string{"drift UV_NO_DEV", "drift UV_LINK_MODE", "drift PATH", "duplicate-definition UV_LINK_MODE",
+		"duplicate-definition PATH", "potentially-unused UV_LINK_MODE_CUSTOM"} {
+		if !seen[want] {
+			t.Errorf("missing finding %q", want)
+		}
+	}
+}
+
 func TestInfrastructureFindings(t *testing.T) {
 	root := project(t, map[string]string{
 		".env.example": "PORT=example-value\nOPTIONAL=unused-fallback\nDOCUMENTED=\n",
