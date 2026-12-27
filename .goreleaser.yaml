@@ -28,4 +28,4 @@ homebrew_casks:
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
     homepage: "https://github.com/Yash1907/envdoctor"
     description: "Check environment variable consistency"
-    skip_upload: auto
+    skip_upload: "{{ if not .Env.HOMEBREW_TAP_GITHUB_TOKEN }}true{{ else }}auto{{ end }}"
